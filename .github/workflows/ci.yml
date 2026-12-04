@@ -37,6 +37,7 @@ jobs:
         run: make connectors && make adversarial-legacy
       - name: Security V2 adversarial suite, vLLM Profile E/C unit gates & offline verify-bundle tests
         run: |
+          python3 tests/test_invariants_lint.py
           COWRIE_LIB_PATH=/tmp/cowrie-cargo-target/release/libcowrie_core.so python3 tests/test_security_v1_3_adversarial.py
           COWRIE_LIB_PATH=/tmp/cowrie-cargo-target/release/libcowrie_core.so python3 tests/test_evidence_bundle.py
           python3 -m pip install --quiet numpy

@@ -40,6 +40,9 @@ BEND_BIN ?= /home/omen/toolchains/bend-2.0.35/rel/bend/bin/bend
 abi-check:
 	python3 harness/check_err_codes.py
 
+lint-invariants:
+	python3 tests/test_invariants_lint.py
+
 adversarial:
 	CARGO_TARGET_DIR=$(HARNESS_TARGET_DIR) cargo build --release --manifest-path harness/cowrie-harness/Cargo.toml
 	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) $(HARNESS_TARGET_DIR)/release/cowrie-harness \
