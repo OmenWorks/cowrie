@@ -2100,7 +2100,8 @@ mod tests {
         let t0 = std::time::Instant::now();
         let res = query_frame_slice(&dos_frame, None, Some("a.*ZZZ"), None, 0, 600).unwrap();
         assert!(res.starts_with("NO_MATCH"));
-        assert!(t0.elapsed().as_millis() < 100, "E3-L2: bounded-wildcard grep took {:?}", t0.elapsed());
+        let max_ms: u128 = if cfg!(debug_assertions) { 1000 } else { 100 };
+        assert!(t0.elapsed().as_millis() < max_ms, "E3-L2: bounded-wildcard grep took {:?} (budget {}ms)", t0.elapsed(), max_ms);
 
         // E3-L3: project_virtual_atlas fetch_examples must produce valid JSON even for keys with quotes/backslashes
         let tricky = Value::Map(vec![(

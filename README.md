@@ -12,10 +12,9 @@
   <a href="https://omenworks.dev/"><strong>omenworks.dev</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://github.com/OmenWorks/cowrie/releases/tag/v1.3.1">Release v1.3.1</a> &nbsp;&middot;&nbsp;
   <a href="https://omenworks.dev/benchmarks">Benchmarks</a> &nbsp;&middot;&nbsp;
-  <a href="docs/QUICKSTART.md">Quickstart</a> &nbsp;&middot;&nbsp;
   <a href="SPEC.md">Wire Spec</a> &nbsp;&middot;&nbsp;
-  <a href="docs/PROFILES.md">Profiles (E/C)</a> &nbsp;&middot;&nbsp;
-  <a href="docs/AUTONOMY-LEASES.md">Autonomy Leases</a> &nbsp;&middot;&nbsp;
+  <a href="docs/SECURITY.md">Security</a> &nbsp;&middot;&nbsp;
+  <a href="CHANGELOG.md">Changelog</a> &nbsp;&middot;&nbsp;
   <a href="https://github.com/OmenWorks/wshard">W-SHARD (Physical AI)</a>
 </p>
 
@@ -40,9 +39,9 @@ Every number below is measured on real hardware with committed JSON receipts:
 | **Canonical Wire & `A2-Split`** | Ryzen 7 7700X · 5 LLMs (`llama.cpp` + `vLLM 0.34.0`) | **`169.8 ns`** zero-alloc C verify · **`98.2%–100.0%`** syntactic KV prefix hit (**`85.1%–99.1%`** w/ volatile timestamp split), **`7.0–12.4×`** faster prefill | [`hardening`](receipts/receipt_v1_1_hardening.json) · [`a2-multi`](receipts/receipt_exp_b2_a2_multi_engine.json) · [`a3-prefix`](receipts/receipt_exp_a3_canonical_prefix.json) |
 | **Edge KV StatePages (`Profile E`)** | RTX 3090 · `llama.cpp` · `32K → 250K` | **`12.1× → 59.0×`** cold E2E-64 (**`73×`** warm · **`76.7× → 175.6×`** TTFT), `KL=0.00`, **`100%`** parity | [`edge-32k-250k`](receipts/receipt_reframe_edge_32k_250k_3090.json) |
 | **Cloud KV StatePages (`Profile C`)** | NVIDIA Blackwell · `vLLM 0.34.0` V4 · `32K` | **`5.91×`** `Llama-3.3-70B-AWQ` (`64/64`) · **`3.30×`** `GLM-4.5-Air` (`3/3` QA) · **`3.15×`** `Mixtral-46.7B` (`64/64`) | [`cloud-big-moe`](receipts/receipt_reframe_cloud_big_moe_blackwell.json) |
-| **Physical-AI Feature Cache & Audit** | NVIDIA H100 80GB · [`OmenWorks/wshard`](https://github.com/OmenWorks/wshard) | **`1,790.0×`** verified `CWSP` reads vs live H.264 decode (**`31.47×`** warm Stage 1 rerun) · **`3/3`** tamper/drift probes blocked · **`16.6 KB`** offline `CWRF` audit | [`W-SHARD Guide`](https://github.com/OmenWorks/wshard/blob/main/docs/WHY_WSHARD_AND_COWRIE_ROBOTICS.md) |
-| **`S3` Semantic Capsules** | Cross-model context handoff | **`~2 KB`** wire vs `907 MB` raw KV · **`100%`** accuracy (`Qwen2.5-14B → 1.5B`, `4K`/`32K`) · **`+100 pp`** beyond worker context window | [`RUN-INDEX.md`](receipts/RUN-INDEX.md) |
-| **Capability V2 & Autonomy Leases** | Adversarial multi-turn security suite | **`12/12`** attack classes, **`205/205`** attacks blocked · Ed25519 single-use capabilities · T0/T1/T2 leases w/ content-addressed rollback | [`security-v1.3`](receipts/receipt_security_v1_3_summary.json) · [`AUTONOMY-LEASES.md`](docs/AUTONOMY-LEASES.md) |
+| **Physical-AI Feature Cache & Audit** | NVIDIA H100 80GB · [`OmenWorks/wshard`](https://github.com/OmenWorks/wshard) | **`1,790.0×`** verified `CWSP` reads vs live H.264 decode (**`31.47×`** warm Stage 1 rerun) · **`3/3`** tamper/drift probes blocked · **`16.6 KB`** offline `CWRF` audit | [`OmenWorks/wshard`](https://github.com/OmenWorks/wshard) |
+| **`S3` Semantic Capsules** | Cross-model context handoff | **`~2 KB`** wire vs `907 MB` raw KV · **`100%`** accuracy (`Qwen2.5-14B → 1.5B`, `4K`/`32K`) · **`+100 pp`** beyond worker context window | [`RUN-INDEX.json`](receipts/RUN-INDEX.json) |
+| **Capability V2 & Autonomy Leases** | Adversarial multi-turn security suite | **`12/12`** attack classes, **`205/205`** attacks blocked · Ed25519 single-use capabilities · T0/T1/T2 leases w/ content-addressed rollback | [`security-v1.3`](receipts/receipt_security_v1_3_summary.json) · [`SPEC.md`](SPEC.md) |
 | **Formal Proofs & Zero-Import WASM** | Lean 4 + Rust + V8 / Node v22 | **`40`** Lean 4 theorems (`leanchecker --fresh`) · **`753`**-case differential harness (`0` disagreements) · **`135.2 KiB`** gzipped WASM (`0.42 ms` warm, `1.91 µs` verify+CID) | [`formal-lean`](receipts/receipt_v1_2_formal_lean.json) · [`wasm-binaries`](receipts/receipt_v1_3_wasm_and_binaries.json) |
 
 ---
@@ -59,7 +58,7 @@ Cowrie ships **one zero-dependency canonical core** (`libcowrie_core`, `cowrie` 
 - **Tiered Autonomy Leases (`COWRIE_LEASE_V1`):** Replace repetitive per-call approval modals with cryptographically bounded delegation — **T0** observe, **T1** reversible workspace writes with automatic content-addressed snapshots & `cowrie lease rollback`, and **T2** high-risk external/exec actions gated by short-lived co-signatures (`<= 300 s`), durable budgets, and revocation lists.
 - **100% Offline Audit Verification (`cowrie verify-bundle`):** Independently verify `.cwwal` hash chains, root-signed `TrustBundle` key lifecycles, and `CWRF` EvidenceBundles with zero network, Python, or GPU required.
 
-### Deployment Profiles ([`docs/PROFILES.md`](docs/PROFILES.md))
+### Deployment Profiles (`python/cowrie/profiles.py`)
 
 | Capability | Profile E (`edge`) — Local Workstation & Robotics | Profile C (`cloud`) — Single-Node Multi-Tenant Serving |
 |---|---|---|
@@ -76,7 +75,7 @@ Cowrie pairs cleanly with **[W-SHARD](https://github.com/OmenWorks/wshard)** acr
 - **Plane 1 — [`OmenWorks/wshard`](https://github.com/OmenWorks/wshard):** Sealed single-file `.wshard` episodes and `.wpack` cloud bundles with short-GOP `WVID` video seeks, strict `int64` nanosecond causal alignment, zero-duplication parent-bound overlays, and parallel data QA.
 - **Plane 2 — [`OmenWorks/cowrie`](https://github.com/OmenWorks/cowrie):** 16 KB SHA-NI `CWSP` NVMe feature caches (`1,790×` faster than live H.264 decode, `31.47×` faster warm reruns, `3/3` tamper/drift checks blocked), sticky `0x84` taint + `EPI_ESTIMATED` governance for mixed web+robot pretraining (`10/10` DataComp-VLM H100 gates PASS), and `16.6 KB` offline-verifiable `CWRF` EvidenceBundles.
 
-Read the full 6-run H100 monograph and recipes in [`WHY_WSHARD_AND_COWRIE_ROBOTICS.md`](https://github.com/OmenWorks/wshard/blob/main/docs/WHY_WSHARD_AND_COWRIE_ROBOTICS.md) and [`ARCHITECTURE_AND_WINS_GUIDE.md`](https://github.com/OmenWorks/wshard/blob/main/docs/ARCHITECTURE_AND_WINS_GUIDE.md).
+See [`OmenWorks/wshard`](https://github.com/OmenWorks/wshard) and its committed H100 JSON receipts for end-to-end recipes.
 
 ---
 
@@ -121,15 +120,14 @@ python3 tests/test_evidence_bundle.py           # Offline cowrie verify-bundle +
 
 ## Ecosystem Integrations
 
-Drop-in adapters live in [`adapters/README.md`](adapters/README.md): **vLLM V1/V4 (`CowrieKVConnectorV1`)**, **`llama.cpp`**, **W-SHARD (Physical AI)**, **MCP (`cowrie mcp-proxy`)**, **LangGraph**, **PydanticAI**, **OpenAI Agents SDK**, **ComfyUI**, **Hugging Face Diffusers**, **LanceDB**, **Cloudflare Workers**, and **Eureka Engine**.
+Drop-in adapters live under [`adapters/`](adapters/): **vLLM V1/V4 (`CowrieKVConnectorV1`)**, **`llama.cpp`**, **W-SHARD (Physical AI)**, **MCP (`cowrie mcp-proxy`)**, **LangGraph**, **PydanticAI**, **OpenAI Agents SDK**, **ComfyUI**, **Hugging Face Diffusers**, **LanceDB**, **Cloudflare Workers**, and **Eureka Engine**.
 
 ---
 
 ## Documentation & Verification
 
-- **Getting Started:** [`docs/QUICKSTART.md`](docs/QUICKSTART.md) · [`docs/PROFILES.md`](docs/PROFILES.md) · [`SPEC.md`](SPEC.md)
-- **Security & Delegation:** [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/AUTONOMY-LEASES.md`](docs/AUTONOMY-LEASES.md) · [`receipts/receipt_security_v1_3_summary.json`](receipts/receipt_security_v1_3_summary.json)
-- **Formal Proofs & Receipts:** [`formal/README.md`](formal/README.md) (`40` Lean 4 theorems) · [`docs/laws-plain-english.md`](docs/laws-plain-english.md) · [`receipts/RUN-INDEX.md`](receipts/RUN-INDEX.md) · [`receipts/receipt_v1_3_wasm_and_binaries.json`](receipts/receipt_v1_3_wasm_and_binaries.json)
+- **Wire Spec & Security:** [`SPEC.md`](SPEC.md) · [`docs/SECURITY.md`](docs/SECURITY.md) · [`receipts/receipt_security_v1_3_summary.json`](receipts/receipt_security_v1_3_summary.json)
+- **Formal Proofs & Receipts:** [`formal/lean/`](formal/lean/) (`40` Lean 4 theorems) · [`receipts/RUN-INDEX.json`](receipts/RUN-INDEX.json) · [`receipts/receipt_v1_3_wasm_and_binaries.json`](receipts/receipt_v1_3_wasm_and_binaries.json)
 - **Releases & Citation:** [`CHANGELOG.md`](CHANGELOG.md) · [`CITATION.cff`](CITATION.cff) · [GitHub Release `v1.3.1`](https://github.com/OmenWorks/cowrie/releases/tag/v1.3.1)
 
 ---

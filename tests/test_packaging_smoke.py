@@ -7,7 +7,7 @@ Verifies:
   2. Wheel bundles native `cowrie/libcowrie_core.so`, `cowrie/_bin/cowrie`, `cowrie/profiles.py`,
      and `cowrie_vllm_adapters/_plugin.py`, and wheel `METADATA` uses absolute PyPI-safe URLs.
   3. Sdist bundles Rust sources (`Cargo.toml`, `Cargo.lock`, `crates/`), Python sources, `README.md`,
-     `README.pypi.md`, `CHANGELOG.md`, `RETRACTION.md`, and `docs/{QUICKSTART,PROFILES,SECURITY,AUTONOMY-LEASES}.md`.
+     `README.pypi.md`, `CHANGELOG.md`, `SPEC.md`, and `docs/SECURITY.md`.
   4. Fresh isolated venv in `/tmp` installs ONLY from the `.whl` (with `COWRIE_LIB`/`COWRIE_BIN`/
      `CARGO_TARGET_DIR` unset so bundled binaries inside `site-packages` MUST be used):
      - `cowrie --help`, `cowrie lease --help`, `cowrie lease issue --help`, `cowrie verify-bundle --help`,
@@ -88,12 +88,9 @@ def main() -> int:
             "README.md",
             "README.pypi.md",
             "CHANGELOG.md",
-            "RETRACTION.md",
+            "SPEC.md",
             "LICENSE",
             "docs/SECURITY.md",
-            "docs/PROFILES.md",
-            "docs/QUICKSTART.md",
-            "docs/AUTONOMY-LEASES.md",
             "crates/cowrie-core/src/lib.rs",
             "crates/cowrie-cli/src/main.rs",
             "python/cowrie/__init__.py",

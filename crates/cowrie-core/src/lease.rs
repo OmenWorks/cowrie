@@ -312,7 +312,11 @@ pub fn parse_flags_value(v: &Value) -> Result<u32, CowrieError> {
 // =========================================================================
 
 /// Linear-time wildcard matcher for tool names (`*` matches any sequence, `?` matches 1 char).
+/// Empty or whitespace-only patterns or tool names are always rejected fail-closed.
 pub fn tool_glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.trim().is_empty() || text.trim().is_empty() {
+        return false;
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -4889,6 +4893,26 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&state_root);
+    }
+
+    #[test]
+    fn empty_tool_never_matches_wildcard_and_nonexistent_workspace_root_fails_closed() {
+        assert!(!tool_glob_match("*", ""));
+        assert!(!tool_glob_match("*", "   "));
+        assert!(!tool_glob_match("", "read_file"));
+        assert!(!tool_glob_match("   ", "read_file"));
+        assert!(tool_glob_match("edit_*", "edit_file"));
+        assert!(tool_glob_match("*", "read_file"));
+
+        // Nonexistent or non-canonical workspace root must fail closed
+        assert!(host::pin_canonical_workspace_root("/nonexistent_cowrie_ws_root_ablation_guard").is_err());
+        assert!(host::pin_canonical_workspace_root("/").is_err());
+
+        // T2 executable/config surface classifier parity
+        for surf in ["Makefile", "build.rs", "Cargo.toml", ".git/hooks/pre-commit", ".mcp.json", "setup.py"] {
+            assert!(is_t2_executable_or_config_surface(surf).is_some(), "expected T2 surface: {}", surf);
+        }
+        assert!(is_t2_executable_or_config_surface("src/app.py").is_none());
     }
 }
 

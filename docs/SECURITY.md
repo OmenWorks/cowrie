@@ -8,7 +8,7 @@ This document states **exactly what Cowrie guarantees** and **what Cowrie does n
 
 ## 1. What Cowrie Guarantees
 
-All guarantees below are enforced by the audited zero-dependency Rust core (`libcowrie_core` / `cowrie_core.wasm`) and verified by the stateful adversarial suite ([`receipt_security_v1_3_summary.json`](../receipts/receipt_security_v1_3_summary.json), `12/12` attack classes, `205/205` attacks refused), the audit regression suite (`tests/test_carbon_audit_regressions.py`, `9/9`), Rust core unit tests (`31/31`), and **40 Lean 4 theorems** (`26` Lean kernel mutants + `16` constructive refutations; see [`docs/laws-plain-english.md`](laws-plain-english.md) and [`formal/AUDIT.md`](../formal/AUDIT.md)).
+All guarantees below are enforced by the audited zero-dependency Rust core (`libcowrie_core` / `cowrie_core.wasm`) and verified by the stateful adversarial suite ([`receipt_security_v1_3_summary.json`](../receipts/receipt_security_v1_3_summary.json), `12/12` attack classes, `205/205` attacks refused), the audit regression suite (`tests/test_carbon_audit_regressions.py`, `9/9`), Rust core unit tests, and **40 Lean 4 theorems** (`26` Lean kernel mutants + `16` constructive refutations; see [`formal/lean/`](../formal/lean/)).
 
 ### 1.1 Byte Integrity & Anti-Malleability (Plane A / Plane C)
 - **Bijective canonical encoding (`COWR`):** Strict UTF-8 byte-sorted key dictionaries, shortest varints, no duplicate keys, no trailing bytes, bounded depth (`MAX_DEPTH = 64`), and deterministic 34-byte SHA-256 multihash CIDs.
@@ -40,7 +40,7 @@ All guarantees below are enforced by the audited zero-dependency Rust core (`lib
 ### 1.4 Secret-Path Refusal, Carbon Audit Hardening, Autonomy Leases & Auditability
 - **Secret-path blocking:** Direct paths, `file://localhost/` URIs, interior quotes/backslash escapes, command tokens, and **symlink targets (including dangling/multi-level symlinks) resolved via `canonicalize`/`realpath`** pointing to sensitive credential locations (`~/.ssh`, `id_rsa`, `id_ed25519`, `.env`, `.env.*`, `.aws`, `.kube`, `.gnupg`, `/etc/shadow`, `/proc/self/environ`, `*.pem`, `*.key`, etc.) are blocked across all tools (including `read_file` and `resources/read`) unless explicitly allow-listed by operator policy (`"/"` allowlist refused; `_cowrie_*` argument smuggling stripped).
 - **Session taint root & bounded parsing:** Multi-read tainted sessions bind one signature via `COWRIE_TAINT_SET_V1`; JSON parsing is bounded (`64 MiB` decoded budget, `65,536 B` key cap) and oversize MCP stdio lines drain in O(1) without desynchronizing JSON-RPC; `CWNL0002` prunes expired nonces atomically; `EvidenceBundle` refuses `revoked_at == 0`, unsigned Plane C tensors, and unescaped control characters.
-- **Tiered Autonomy Leases (`COWRIE_LEASE_V1`):** For bounded multi-step agent runs, [`docs/AUTONOMY-LEASES.md`](AUTONOMY-LEASES.md) adds local T0/T1/T2 leases (single-use or long lease), host-pinned workspace roots, durable budgets, content-addressed pre/post-image snapshots with `cowrie lease rollback`, compact `COWRIE_LEASE_DIGEST_V1` checkpoint digests, revocation, and optional dual-key high-risk T2 co-signatures (`<= 300 s`).
+- **Tiered Autonomy Leases (`COWRIE_LEASE_V1`):** For bounded multi-step agent runs, `crates/cowrie-core/src/lease.rs` enforces local T0/T1/T2 leases (single-use or long lease), host-pinned workspace roots, durable budgets, content-addressed pre/post-image snapshots with `cowrie lease rollback`, compact `COWRIE_LEASE_DIGEST_V1` checkpoint digests, revocation, and optional dual-key high-risk T2 co-signatures (`<= 300 s`).
 - **Refusal audit logging:** Every refusal is logged to stderr (`[cowrie][refuse] ...`) and persisted to the hash-chained `.cwwal` audit log when configured.
 
 ---
@@ -64,9 +64,8 @@ python3 tests/test_carbon_audit_regressions.py
 python3 tests/test_autonomy_leases.py
 ```
 
-Receipts & Reports:
+Receipts & Specifications:
 - Summary receipt: [`receipts/receipt_security_v1_3_summary.json`](../receipts/receipt_security_v1_3_summary.json) (`12/12` classes, `205/205` refused)
 - Per-attack-class receipts (`SEC-01`..`SEC-12`): [`receipts/security/`](../receipts/security/)
-- Carbon audit triage & summary: [`reports/CARBON-AUDIT-TRIAGE.md`](../reports/CARBON-AUDIT-TRIAGE.md) · [`reports/CARBON-AUDIT-SUMMARY.md`](../reports/CARBON-AUDIT-SUMMARY.md)
-- Autonomy leases spec: [`docs/AUTONOMY-LEASES.md`](AUTONOMY-LEASES.md)
-- Complete experimental ledger: [`receipts/RUN-INDEX.md`](../receipts/RUN-INDEX.md)
+- Wire specification: [`SPEC.md`](../SPEC.md)
+- Machine-readable receipt index: [`receipts/RUN-INDEX.json`](../receipts/RUN-INDEX.json)

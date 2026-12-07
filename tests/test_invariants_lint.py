@@ -126,13 +126,35 @@ def test_readme_pypi_absolute_urls() -> None:
 
 def test_no_tracked_build_artifacts() -> None:
     out = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True)
+    tracked = out.splitlines()
     bad = [
-        line for line in out.splitlines()
+        line for line in tracked
         if any(seg in line.split("/") for seg in ("target", "dist", "__pycache__"))
         or line.endswith((".so", ".dylib", ".dll", ".pyc"))
         or ".egg-info/" in line
     ]
     assert not bad, f"Build artifacts must not be tracked in git: {bad[:10]}"
+
+
+def test_no_internal_doc_bloat_and_manifest_parity() -> None:
+    tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
+    forbidden_prefixes = ("reports/", "docs/archive/")
+    forbidden_exact = {"RETRACTION.md", "ROADMAP.md", "docs/laws-plain-english.md", "formal/AUDIT.md", "receipts/RUN-INDEX.md"}
+    leaked_docs = [
+        f for f in tracked
+        if f.startswith(forbidden_prefixes) or f in forbidden_exact
+    ]
+    assert not leaked_docs, f"Internal/pruned doc bloat must not be tracked in git: {leaked_docs[:10]}"
+
+    # Every explicit `include` target in MANIFEST.in must exist on disk
+    manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+    missing = []
+    for line in manifest.splitlines():
+        if line.startswith("include "):
+            for tok in line.split()[1:]:
+                if not (ROOT / tok).exists():
+                    missing.append(tok)
+    assert not missing, f"MANIFEST.in references missing files: {missing}"
 
 
 def main() -> int:
@@ -143,6 +165,7 @@ def main() -> int:
         test_public_docs_links_and_hygiene,
         test_readme_pypi_absolute_urls,
         test_no_tracked_build_artifacts,
+        test_no_internal_doc_bloat_and_manifest_parity,
     ]
     for fn in tests:
         fn()

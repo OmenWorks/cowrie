@@ -1,7 +1,7 @@
 {
   "suite": "cowrie_v1_3_security_adversarial_fuzz",
   "version": "1.3.1",
-  "timestamp_utc": "2026-12-01T07:24:29Z",
+  "timestamp_utc": "2026-12-07T02:33:31Z",
   "attack_classes_total": 12,
   "attack_classes_passed": 12,
   "total_attack_attempts": 205,

@@ -1,5 +1,5 @@
-include README.md README.pypi.md CHANGELOG.md RETRACTION.md LICENSE Cargo.toml Cargo.lock pyproject.toml setup.py
-include docs/SECURITY.md docs/PROFILES.md docs/QUICKSTART.md docs/AUTONOMY-LEASES.md
+include README.md README.pypi.md CHANGELOG.md SPEC.md LICENSE Cargo.toml Cargo.lock pyproject.toml setup.py
+include docs/SECURITY.md
 recursive-include crates *.rs *.toml *.h
 recursive-include python *.py
 recursive-include adapters/vllm *.py
