@@ -3,12 +3,14 @@ main = "src/index.mjs"
 compatibility_date = "2026-11-01"
 
 [vars]
-COWRIE_VIRTUALIZE_BYTES = "16384"
+# B2-b virtualization is OFF by default ("0"). Set >= "65536" to opt in for large logs / Spill Arena.
+COWRIE_VIRTUALIZE_BYTES = "0"
 COWRIE_MODE = "enforce"
 # Set UPSTREAM_MCP_URL and COWRIE_OWNER_PUBKEY via `wrangler secret put` or [vars]:
 # UPSTREAM_MCP_URL = "https://your-mcp-server.example.com/mcp"
 # COWRIE_OWNER_PUBKEY = "<64-hex-ed25519-pubkey>"
 
+# Required for POST /mcp (requests fail closed with HTTP 503 if this DO binding is absent).
 [[durable_objects.bindings]]
 name = "COWRIE_MCP_SESSION"
 class_name = "CowrieMcpSessionDO"

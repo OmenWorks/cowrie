@@ -59,6 +59,40 @@ def verify_trust_bundle(trust_bundle: Dict[str, Any], expected_root_pubkey_32: b
     """Verify a signed `cowrie.trust_bundle.v1` dict offline against a pinned 32-byte root pubkey."""
     if not isinstance(trust_bundle, dict) or trust_bundle.get("schema") != "cowrie.trust_bundle.v1":
         return False
+    tenant_id = trust_bundle.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id:
+        return False
+    rev_epoch = trust_bundle.get("revocation_epoch")
+    if not isinstance(rev_epoch, int) or isinstance(rev_epoch, bool) or rev_epoch < 0:
+        return False
+    keys = trust_bundle.get("keys")
+    if not isinstance(keys, list):
+        return False
+    seen_kids: set[str] = set()
+    for ke in keys:
+        if not isinstance(ke, dict):
+            return False
+        kid = ke.get("kid")
+        if not isinstance(kid, str) or not kid or kid in seen_kids:
+            return False
+        seen_kids.add(kid)
+        pk_s = ke.get("pubkey")
+        if not isinstance(pk_s, str):
+            return False
+        try:
+            if len(bytes.fromhex(pk_s)) != 32:
+                return False
+        except ValueError:
+            return False
+        if ke.get("state") not in ("active_sign", "verify_only", "historical_only", "revoked"):
+            return False
+        vf = ke.get("valid_from")
+        vu = ke.get("valid_until", 0)
+        ra = ke.get("revoked_at", 0)
+        if any(not isinstance(x, int) or isinstance(x, bool) or x < 0 for x in (vf, vu, ra)):
+            return False
+        if vu != 0 and vu < vf:
+            return False
     if str(trust_bundle.get("root_pubkey", "")).lower() != bytes(expected_root_pubkey_32).hex():
         return False
     try:

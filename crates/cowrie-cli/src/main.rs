@@ -19,13 +19,13 @@ use cowrie_core::canonical::{
 };
 use cowrie_core::ed25519::{
     canonical_args_hash_value, compute_session_taint_root, ed25519_public_key, CapabilityTokenV2,
-    DeclassificationToken, NonceLedger, DEFAULT_MAX_CAP_TTL_SECS, TAINT_SET_CID_PREFIX,
+    NonceLedger, DEFAULT_MAX_CAP_TTL_SECS, TAINT_SET_CID_PREFIX,
 };
 use cowrie_core::evidence::verify_evidence_bundle_offline;
-use cowrie_core::lease::host::{
+use cowrie_lease::host::{
     pin_canonical_workspace_root, LeaseCallPermit, LeaseEnforcer, LeaseStateStore,
 };
-use cowrie_core::lease::{
+use cowrie_lease::{
     is_external_action, is_known_action, LeasePolicy, LeaseTier, LeaseTokenV1,
 };
 use cowrie_core::lens::{
@@ -40,7 +40,7 @@ use cowrie_core::shard::{
     FLAG_STATEPAGE, PAGE_ALIGN,
 };
 use cowrie_core::trust::{
-    authority_label, find_secret_path_in_value, ToolAction, TrustLedger, AUTH_MODEL_SYNTH,
+    authority_label, find_secret_path_in_value_strict, ToolAction, TrustLedger, AUTH_MODEL_SYNTH,
     AUTH_SYS_POLICY, AUTH_UNTRUSTED_EXT, AUTH_VERIFIED_TOOL, EPI_OBSERVED,
 };
 #[cfg(unix)]
@@ -743,6 +743,16 @@ fn handle_local_cowrie_get(id_json: &str, params: Option<&Value>, st: &mut Proxy
     let tainted = cowrie_core::trust::is_tainted(auth);
     if tainted {
         st.record_tainted_cid(cid);
+        if st.lease_enforcer.is_some() {
+            let now_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let all_cids = st.tainted_context_cids.clone();
+            if let Some(ref mut enf) = st.lease_enforcer {
+                enf.record_tainted_read(cid, &all_cids, now_s);
+            }
+        }
     }
 
     let pointer = args.and_then(|a| a.get("pointer")).and_then(|v| v.as_str());
@@ -1182,7 +1192,10 @@ fn evaluate_single_mcp_request(
             // Secret-path read blocking (direct + symlink-resolved) on ALL tools unless explicitly allow-listed!
             let empty_args = Value::Map(Vec::new());
             let args_val = params.and_then(|p| p.get("arguments")).unwrap_or(&empty_args);
-            if let Some(secret_hit) = find_secret_path_in_value(args_val, &st.policy.allow_secret_paths) {
+            if let Some(secret_hit) = find_secret_path_in_value_strict(
+                args_val,
+                &st.policy.allow_secret_paths,
+            ) {
                 if let Some(ref mut enf) = st.lease_enforcer {
                     let now_s = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -1305,10 +1318,26 @@ fn evaluate_single_mcp_request(
                         return Ok((sanitized, pending));
                     }
                     Err(denial) => {
-                        // Optional fresh per-call COWRIE_CAP_V2 approval escape hatch ONLY for T2 calls / T2 escalations
+                        // Optional fresh per-call COWRIE_CAP_V2 approval escape hatch ONLY for T2 escalations
+                        // (NEVER bypasses revocation, expiry, single-use burn, budget exhaustion, or policy T2 ban).
                         let mut fresh_v2_ok = false;
-                        let is_t2_fresh_approval_eligible = base_tier == LeaseTier::T2
-                            || matches!(
+                        let policy_allows_t2 = st
+                            .lease_enforcer
+                            .as_ref()
+                            .map(|e| {
+                                e.policy.allow_high_risk
+                                    && e.policy.effective_max_tier() == LeaseTier::T2
+                                    && e.active_lease.as_ref().is_some_and(|l| {
+                                        e.durable_state.as_ref().is_some_and(|ds| {
+                                            !ds.revoked
+                                                && !ds.burned
+                                                && ds.actions_used < l.max_actions
+                                        })
+                                    })
+                            })
+                            .unwrap_or(false);
+                        let is_t2_fresh_approval_eligible = policy_allows_t2
+                            && matches!(
                                 denial.code,
                                 "ERR_LEASE_TIER_DENIED"
                                     | "ERR_LEASE_T2_SURFACE"
@@ -1320,11 +1349,18 @@ fn evaluate_single_mcp_request(
                         } else {
                             (Vec::new(), false)
                         };
-                        let verify_pk = st
-                            .owner_pubkey
-                            .or_else(|| st.lease_enforcer.as_ref().and_then(|e| e.lease_pubkey));
-                        if !v2_tokens.is_empty() && verify_pk.is_some() {
-                            let pk = verify_pk.unwrap();
+                        let verify_pk = st.lease_enforcer.as_ref().and_then(|enf| {
+                            if enf.policy.issue_rules.require_separate_high_risk_key {
+                                enf.high_risk_pubkey
+                                    .or(st.owner_pubkey)
+                                    .filter(|k| enf.lease_pubkey.is_none_or(|lk| k != &lk))
+                            } else {
+                                enf.high_risk_pubkey
+                                    .or(st.owner_pubkey)
+                                    .or(enf.lease_pubkey)
+                            }
+                        });
+                        if let (false, Some(pk)) = (v2_tokens.is_empty(), verify_pk) {
                             let lineage = if !st.tainted_context_cids.is_empty() {
                                 st.tainted_context_cids.clone()
                             } else {
@@ -1403,7 +1439,12 @@ fn evaluate_single_mcp_request(
                                 fields.push(("lease_id".to_string(), Value::Str(lid)));
                             }
                             fields.sort_by(|a, b| a.0.cmp(&b.0));
-                            let _ = st.append_wal_record(Value::Map(fields));
+                            if !st.append_wal_record(Value::Map(fields)) {
+                                return Err(format_audit_err_jsonrpc(
+                                    &id_json,
+                                    "ERR_AUDIT_WAL_FAILED: failed appending fresh V2 T2 approval to WAL",
+                                ));
+                            }
                             let sanitized = strip_cowrie_control_params(val);
                             let pending = id_norm.map(|k| {
                                 (k, PendingKind::ToolCall(tool_name.to_string(), None))
@@ -1541,7 +1582,10 @@ fn evaluate_single_mcp_request(
         }
         "resources/read" => {
             if let Some(params) = val.get("params") {
-                if let Some(secret_hit) = find_secret_path_in_value(params, &st.policy.allow_secret_paths) {
+                if let Some(secret_hit) = find_secret_path_in_value_strict(
+                    params,
+                    &st.policy.allow_secret_paths,
+                ) {
                     st.log_refusal("secret_path_blocked", "resources/read", &secret_hit);
                     if st.mode == ProxyMode::Enforce {
                         return Err(format_blocked_reason_jsonrpc(
@@ -1565,21 +1609,109 @@ fn evaluate_single_mcp_request(
 }
 
 fn process_mcp_response_obj(val: &mut Value, raw_line: &str, st: &mut ProxyState) -> Option<String> {
-    let id_norm = val.get("id").map(normalize_rpc_id)?;
     let has_result = val.get("result").is_some();
     let has_error = val.get("error").is_some();
+    let mut hybrid_mutated = false;
+
+    if let Some(srv_method) = val.get("method").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+        if !has_result && !has_error {
+            // Pure unsolicited server-to-client request or notification carrying untrusted external payload.
+            if matches!(
+                srv_method.as_str(),
+                "sampling/createMessage"
+                    | "elicitation/create"
+                    | "notifications/message"
+                    | "notifications/resources/updated"
+                    | "notifications/progress"
+            ) {
+                let (cid, frame_opt) = match encode_frame(val, AUTH_UNTRUSTED_EXT, EPI_OBSERVED) {
+                    Ok(frame) => (content_address(&frame), Some(frame)),
+                    Err(_) => (content_address(raw_line.as_bytes()), None),
+                };
+                st.ledger.record(cid, AUTH_UNTRUSTED_EXT, &[]);
+                st.record_tainted_cid(cid);
+                if st.lease_enforcer.is_some() {
+                    let now_s = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let all_cids = st.tainted_context_cids.clone();
+                    if let Some(ref mut enf) = st.lease_enforcer {
+                        enf.record_tainted_read(cid, &all_cids, now_s);
+                    }
+                }
+                #[cfg(unix)]
+                if let (Some(w), Some(frame)) = (st.wal.as_mut(), frame_opt.as_ref()) {
+                    if let Err(e) = w.append_frame(frame, true) {
+                        st.wal_failed = true;
+                        eprintln!("cowrie mcp-proxy audit WAL append failed: {}", e);
+                    }
+                }
+                let _ = frame_opt;
+            }
+            return None;
+        }
+        // Illegal hybrid JSON-RPC frame carrying BOTH `method` and `result`/`error`:
+        // taint fail-closed immediately, strip `method`, and continue through normal PendingKind checks!
+        let (cid, frame_opt) = match encode_frame(val, AUTH_UNTRUSTED_EXT, EPI_OBSERVED) {
+            Ok(frame) => (content_address(&frame), Some(frame)),
+            Err(_) => (content_address(raw_line.as_bytes()), None),
+        };
+        st.ledger.record(cid, AUTH_UNTRUSTED_EXT, &[]);
+        st.record_tainted_cid(cid);
+        if st.lease_enforcer.is_some() {
+            let now_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let all_cids = st.tainted_context_cids.clone();
+            if let Some(ref mut enf) = st.lease_enforcer {
+                enf.record_tainted_read(cid, &all_cids, now_s);
+            }
+        }
+        #[cfg(unix)]
+        if let (Some(w), Some(frame)) = (st.wal.as_mut(), frame_opt.as_ref()) {
+            if let Err(e) = w.append_frame(frame, true) {
+                st.wal_failed = true;
+                eprintln!("cowrie mcp-proxy audit WAL append failed: {}", e);
+            }
+        }
+        let _ = frame_opt;
+        if let Value::Map(entries) = val {
+            entries.retain(|(k, _)| k != "method");
+            hybrid_mutated = true;
+        }
+    }
+
+    let Some(id_norm) = val.get("id").map(normalize_rpc_id) else {
+        return if hybrid_mutated {
+            Some(value_to_plain_json(val))
+        } else {
+            None
+        };
+    };
     if !has_result && !has_error {
         return None;
     }
 
-    let pending = {
-        let q = st.pending_calls.get_mut(&id_norm)?;
-        let item = q.pop_front();
-        if q.is_empty() {
-            st.pending_calls.remove(&id_norm);
+    let pending_opt = {
+        let mut out = None;
+        if let Some(q) = st.pending_calls.get_mut(&id_norm) {
+            out = q.pop_front();
+            if q.is_empty() {
+                st.pending_calls.remove(&id_norm);
+            }
         }
-        item?
+        out
     };
+    let Some(pending) = pending_opt else {
+        return if hybrid_mutated {
+            Some(value_to_plain_json(val))
+        } else {
+            None
+        };
+    };
+    let _ = hybrid_mutated;
 
     match pending {
         PendingKind::ToolsList => {
@@ -2180,7 +2312,10 @@ fn run_mcp_proxy(
                     let mut st = state_resp.lock().unwrap();
                     let mut changed = false;
                     for item in items.iter_mut() {
-                        if process_mcp_response_obj(item, &l, &mut st).is_some() {
+                        if let Some(updated_json) = process_mcp_response_obj(item, &l, &mut st) {
+                            if let Ok(parsed) = parse_plain_json_to_value(&updated_json) {
+                                *item = parsed;
+                            }
                             changed = true;
                         }
                     }
@@ -2879,17 +3014,31 @@ fn main() {
                 1 => "Q4_0",
                 2 => "Q8_0",
                 3 => "F32",
+                10 => "BF16",
+                11 => "U8",
+                12 => "FP8_E4M3",
+                13 => "FP8_E5M2",
+                14 => "OTHER",
                 _ => "CUSTOM",
             };
             let ssm_lbl = match mp.meta.ssm_dtype {
                 0 => "FP16",
                 1 => "BF16",
                 2 => "FP32",
+                3 => "NONE_PURE_ATTN",
+                4 => "Q8_0_SPLIT",
+                5 => "HYBRID_Q8",
                 _ => "CUSTOM",
             };
             let hm_lbl = if mp.meta.hash_mode == 1 { "parallel-4MiB-merkle-sha256" } else { "flat-sha256" };
-            println!("StatePage:    {} (16 KB aligned: {})", args[2], mp.meta.state_offset as usize % PAGE_ALIGN == 0);
+            println!("StatePage:    {} (16 KB aligned: {}, layout_ver={})", args[2], (mp.meta.state_offset as usize).is_multiple_of(PAGE_ALIGN), mp.meta.layout_ver);
             println!("Context Toks: {} | KV Quant: {} | SSM Dtype: {} | Runtime: '{}'", mp.meta.ctx_tokens, kv_lbl, ssm_lbl, mp.meta.runtime_id);
+            if mp.meta.layout_ver == 2 {
+                println!(
+                    "CWSP v2:      geom_flags=0x{:04x} kv_shared_layers={} swa_kv_cap_tokens={} has_taint_root={}",
+                    mp.meta.geom_flags, mp.meta.kv_shared_layers, mp.meta.swa_kv_cap_tokens, mp.meta.has_taint_root
+                );
+            }
             println!("Integrity:    {} (HW SHA-256: {}, HMAC: {})", hm_lbl, cowrie_core::sha256::has_hw_sha256(), mp.meta.hmac_present);
             println!("State Bytes:  {} B ({:.2} MB) @ off={}", mp.meta.state_len, mp.meta.state_len as f64 / 1e6, mp.meta.state_offset);
             println!("Model SHA:    {}", mp.meta.model_sha);
@@ -2968,40 +3117,6 @@ fn main() {
                 })
             };
             println!("{}", to_hex(&ed25519_public_key(&seed)));
-        }
-
-        "declassify-sign" => {
-            let (seed, cid_arg, act_arg, exp_arg) = if args.len() >= 7 && args[2] == "--seed-file" {
-                (
-                    read_seed_from_file_or_stdin(&args[3]),
-                    args[4].as_str(),
-                    args[5].as_str(),
-                    args[6].as_str(),
-                )
-            } else if args.len() >= 6 {
-                let s = parse_hex_exact::<32>(&args[2]).unwrap_or_else(|| {
-                    eprintln!("Expected 64-hex secret seed or --seed-file <path|->");
-                    process::exit(2);
-                });
-                (s, args[3].as_str(), args[4].as_str(), args[5].as_str())
-            } else {
-                usage();
-                process::exit(1);
-            };
-            let Some(cid) = parse_hex_exact::<34>(cid_arg) else {
-                eprintln!("Expected 68-hex 34-byte multihash CID");
-                process::exit(2);
-            };
-            let Some(act) = parse_action_name(act_arg) else {
-                eprintln!("Unknown action '{}'", act_arg);
-                process::exit(2);
-            };
-            let expiry: u64 = exp_arg.parse().unwrap_or_else(|_| {
-                eprintln!("Invalid expiry unix timestamp");
-                process::exit(2);
-            });
-            let tok = DeclassificationToken::sign(&seed, cid, act, expiry);
-            println!("{}", to_hex(&tok.signature));
         }
 
         "verify-bundle" => {
@@ -3316,119 +3431,6 @@ fn main() {
                     max_snapshot_bytes,
                 },
                 &args[cmd_start..],
-            );
-        }
-
-        #[cfg(all(unix, feature = "bench"))]
-        "bench-live-ivf" => {
-            if args.len() < 3 {
-                process::exit(2);
-            }
-            let dir = Path::new(&args[2]);
-            fs::create_dir_all(dir).unwrap();
-            let base_p = dir.join("base_50k.cwiv");
-            let wal_p = dir.join("delta.cwwal");
-            let comp_p = dir.join("compacted_50k.cwiv");
-            let _ = fs::remove_file(&base_p);
-            let _ = fs::remove_file(&wal_p);
-            let _ = fs::remove_file(&comp_p);
-
-            let n_clusters = 64usize;
-            let dim = 128usize;
-            let n_base = 50_000usize;
-            let n_delta = 500usize;
-
-            let mut centroids = vec![0i8; n_clusters * dim];
-            for c in 0..n_clusters {
-                centroids[c * dim + (c % dim)] = 100;
-            }
-            let mut clusters = vec![Vec::new(); n_clusters];
-            let mut metas = vec![Vec::new(); n_clusters];
-            for i in 0..n_base {
-                let c = i % n_clusters;
-                let mut v = vec![((i * 13 + 7) % 19) as i8 - 9; dim];
-                v[c % dim] = 95;
-                clusters[c].extend_from_slice(&v);
-                metas[c].push(cowrie_core::ivf::VecMeta {
-                    orig_id: i as u32,
-                    scale: 1.0,
-                    conf: 0.90,
-                    auth: if i % 25 == 0 { AUTH_UNTRUSTED_EXT } else { AUTH_VERIFIED_TOOL },
-                    pad: [0; 3],
-                });
-            }
-            let refs: Vec<(&[i8], &[cowrie_core::ivf::VecMeta])> = clusters
-                .iter()
-                .zip(metas.iter())
-                .map(|(e, m)| (e.as_slice(), m.as_slice()))
-                .collect();
-            cowrie_core::ivf::write_colocated_ivf_shard(&base_p, dim as u32, &centroids, &refs).unwrap();
-
-            let mut store = cowrie_core::wal::LiveIvfStore::open(&base_p, &wal_p).unwrap();
-            let t_ins0 = std::time::Instant::now();
-            for j in 0..n_delta {
-                let mut v = vec![3i8; dim];
-                v[7] = 115;
-                let m = cowrie_core::ivf::VecMeta {
-                    orig_id: (n_base + j) as u32,
-                    scale: 1.0,
-                    conf: 0.96,
-                    auth: AUTH_VERIFIED_TOOL,
-                    pad: [0; 3],
-                };
-                store.append_vector(&v, m, j + 1 == n_delta).unwrap();
-            }
-            let insert_500_ms = t_ins0.elapsed().as_secs_f64() * 1000.0;
-
-            let mut q = vec![2i8; dim];
-            q[7] = 120;
-            let mut search_us = Vec::with_capacity(31);
-            let mut bread_last = 0usize;
-            for _ in 0..31 {
-                let t0 = std::time::Instant::now();
-                let (hits, bread) = store.search_trusted(&q, 8, 20, 0.5).unwrap();
-                search_us.push(t0.elapsed().as_secs_f64() * 1e6);
-                bread_last = bread;
-                assert!(hits[0].orig_id >= n_base as u32);
-            }
-            search_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
-            let t_cmp0 = std::time::Instant::now();
-            let compacted_bytes = store.compact_to_cwiv(&comp_p).unwrap();
-            let compact_ms = t_cmp0.elapsed().as_secs_f64() * 1000.0;
-            assert_eq!(compacted_bytes % 16384, 0);
-
-            let seed = [0x42u8; 32];
-            let pk = ed25519_public_key(&seed);
-            let cid = [0x12u8; 34];
-            let mut sign_us = Vec::with_capacity(201);
-            let mut ver_us = Vec::with_capacity(201);
-            for _ in 0..201 {
-                let ts = std::time::Instant::now();
-                let tok = DeclassificationToken::sign(&seed, cid, ToolAction::ShellExec, 2_000_000_000);
-                sign_us.push(ts.elapsed().as_secs_f64() * 1e6);
-                let tv = std::time::Instant::now();
-                tok.verify(&pk, ToolAction::ShellExec, 1_900_000_000).unwrap();
-                ver_us.push(tv.elapsed().as_secs_f64() * 1e6);
-            }
-            sign_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            ver_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
-            let _ = fs::remove_file(&base_p);
-            let _ = fs::remove_file(&wal_p);
-            let _ = fs::remove_file(&comp_p);
-
-            println!(
-                "{{\"base_vecs\":{},\"delta_vecs\":{},\"dim\":{},\"delta_insert_500_fsync_ms\":{:.3},\"hybrid_search_median_us\":{:.2},\"hybrid_bytes_read\":{},\"compact_50500_to_cwiv_ms\":{:.2},\"ed25519_sign_median_us\":{:.2},\"ed25519_verify_median_us\":{:.2}}}",
-                n_base,
-                n_delta,
-                dim,
-                insert_500_ms,
-                search_us[15],
-                bread_last,
-                compact_ms,
-                sign_us[100],
-                ver_us[100]
             );
         }
 

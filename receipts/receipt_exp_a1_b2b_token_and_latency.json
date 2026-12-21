@@ -3,7 +3,7 @@
   "claim": "B2B 89% token spend reduction (multi-model + fresh task set + lazy-fetch latency + rough-edge regimes)",
   "date": "2026-11-28",
   "runtime": {
-    "server": "/home/omen/llama-d1-src/build/bin/llama-server",
+    "server": "~/llama-d1-src/build/bin/llama-server",
     "gpu": "NVIDIA GeForce RTX 3090 (24 GiB)",
     "seed": 42,
     "temperature": 0.0,

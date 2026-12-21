@@ -90,6 +90,7 @@ impl Sha512 {
         self.h[5] = self.h[5].wrapping_add(f);
         self.h[6] = self.h[6].wrapping_add(g);
         self.h[7] = self.h[7].wrapping_add(hh);
+        zeroize_u64s(&mut w);
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
@@ -157,6 +158,14 @@ fn zeroize_bytes(buf: &mut [u8]) {
 
 #[inline(never)]
 fn zeroize_u64s(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_i64s(buf: &mut [i64]) {
     for w in buf.iter_mut() {
         unsafe { core::ptr::write_volatile(w, 0) };
     }
@@ -389,6 +398,13 @@ impl GeP3 {
         fpack(&p8.x) == [0u8; 32] && fpack(&fsub(&p8.y, &p8.z)) == [0u8; 32]
     }
 
+    fn zeroize(&mut self) {
+        zeroize_i64s(&mut self.x);
+        zeroize_i64s(&mut self.y);
+        zeroize_i64s(&mut self.z);
+        zeroize_i64s(&mut self.t);
+    }
+
     fn scalarmult(&self, s: &[u8; 32]) -> Self {
         let mut r0 = Self::neutral();
         let mut r1 = *self;
@@ -399,6 +415,7 @@ impl GeP3 {
             r0 = r0.add(&r0);
             Self::cswap(&mut r0, &mut r1, bit);
         }
+        r1.zeroize();
         r0
     }
 
@@ -506,7 +523,9 @@ pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
     az[0] &= 248;
     az[31] = (az[31] & 63) | 64;
     let mut scalar: [u8; 32] = az[..32].try_into().unwrap();
-    let pk = GeP3::basepoint().scalarmult(&scalar).to_bytes();
+    let mut pt = GeP3::basepoint().scalarmult(&scalar);
+    let pk = pt.to_bytes();
+    pt.zeroize();
     zeroize_bytes(&mut az);
     zeroize_bytes(&mut scalar);
     pk
@@ -518,14 +537,18 @@ pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
     az[0] &= 248;
     az[31] = (az[31] & 63) | 64;
     let mut a_scalar: [u8; 32] = az[..32].try_into().unwrap();
-    let pk = GeP3::basepoint().scalarmult(&a_scalar).to_bytes();
+    let mut pk_pt = GeP3::basepoint().scalarmult(&a_scalar);
+    let pk = pk_pt.to_bytes();
+    pk_pt.zeroize();
 
     let mut hr = Sha512::new();
     hr.update(&az[32..64]);
     hr.update(msg);
     let mut r_full = hr.finalize();
     let mut r_scalar = mod_l_wide(&r_full);
-    let r_bytes = GeP3::basepoint().scalarmult(&r_scalar).to_bytes();
+    let mut r_pt = GeP3::basepoint().scalarmult(&r_scalar);
+    let r_bytes = r_pt.to_bytes();
+    r_pt.zeroize();
 
     let mut hk = Sha512::new();
     hk.update(&r_bytes);
@@ -687,7 +710,6 @@ impl DeclassificationToken {
 // =========================================================================
 
 pub const CAPABILITY_V2_DOMAIN: &[u8] = b"COWRIE_CAP_V2\0";
-pub const CHALLENGE_V2_DOMAIN: &[u8] = b"COWRIE_CHAL_V2\0";
 pub const TAINT_SET_DOMAIN: &[u8] = b"COWRIE_TAINT_SET_V1\0";
 /// Distinct 2-byte prefix (`0x53 0x20`, `'S'`) for 34-byte session taint-set root CIDs so a
 /// taint-set root can NEVER collide with a single-frame multihash `content_address` (`0x12 0x20`).
@@ -742,14 +764,6 @@ fn is_all_zero_16(b: &[u8; 16]) -> bool {
         acc |= x;
     }
     acc == 0
-}
-
-fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
 }
 
 /// Strip top-level `_cowrie_*` control keys from a parsed JSON arguments value before canonical hashing.
@@ -958,9 +972,120 @@ impl CapabilityTokenV2 {
     }
 }
 
+#[cfg(unix)]
+mod nonce_sys {
+    extern "C" {
+        pub fn flock(fd: i32, operation: i32) -> i32;
+    }
+    pub const LOCK_EX: i32 = 2;
+    pub const LOCK_UN: i32 = 8;
+}
+
+#[cfg(unix)]
+struct NonceFlockGuard {
+    fd: i32,
+}
+
+#[cfg(unix)]
+impl NonceFlockGuard {
+    fn lock_ex(fd: i32) -> Result<Self, CowrieError> {
+        if unsafe { nonce_sys::flock(fd, nonce_sys::LOCK_EX) } != 0 {
+            return Err(CowrieError::IoError);
+        }
+        Ok(Self { fd })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NonceFlockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = nonce_sys::flock(self.fd, nonce_sys::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn nonce_fsync_parent(path: &std::path::Path) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if let Ok(df) = std::fs::File::open(parent) {
+        let _ = df.sync_all();
+    }
+}
+
+#[cfg(unix)]
+fn open_and_lock_nonce_file(
+    path: &std::path::Path,
+) -> Result<(std::fs::File, NonceFlockGuard, u64, u64), CowrieError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    let o_nofollow = nonce_o_nofollow();
+    for _ in 0..16 {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(o_nofollow)
+            .open(path)
+            .map_err(|_| CowrieError::IoError)?;
+        let meta = file.metadata().map_err(|_| CowrieError::IoError)?;
+        if !meta.file_type().is_file() || (meta.mode() & 0o077) != 0 {
+            return Err(CowrieError::InvalidContract);
+        }
+        let guard = NonceFlockGuard::lock_ex(file.as_raw_fd())?;
+        match std::fs::symlink_metadata(path) {
+            Ok(pmeta) if pmeta.dev() == meta.dev() && pmeta.ino() == meta.ino() => {
+                return Ok((file, guard, meta.dev(), meta.ino()));
+            }
+            _ => {
+                drop(guard);
+                drop(file);
+            }
+        }
+    }
+    Err(CowrieError::IoError)
+}
+
+#[cfg(unix)]
+fn parse_nonce_records_into(
+    body: &[u8],
+    now_unix_secs: u64,
+    seen: &mut std::collections::HashMap<[u8; 16], u64>,
+) -> Result<(usize, usize), CowrieError> {
+    if body.len() % NONCE_RECORD_BYTES != 0 {
+        return Err(CowrieError::Truncated);
+    }
+    let mut records = 0usize;
+    let mut pruned = 0usize;
+    for chunk in body.chunks_exact(NONCE_RECORD_BYTES) {
+        records += 1;
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&chunk[..16]);
+        let expiry = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        if now_unix_secs > 0 && expiry.saturating_add(MAX_CLOCK_SKEW_SECS) < now_unix_secs {
+            pruned += 1;
+            continue;
+        }
+        seen.entry(nonce)
+            .and_modify(|e| {
+                if expiry > *e {
+                    *e = expiry;
+                }
+            })
+            .or_insert(expiry);
+    }
+    Ok((records, pruned))
+}
+
 /// Single-use nonce ledger preventing V2 capability replay within a session and (when disk-backed)
 /// across OS process restarts via an `O_NOFOLLOW`, `0600`, `fsync`'d `CWNL0002` journal with
-/// skew-guarded expiry pruning (`expiry + MAX_CLOCK_SKEW_SECS < now`) and crash-safe compaction.
+/// per-operation `flock(LOCK_EX)` synchronization, skew-guarded expiry pruning
+/// (`expiry + MAX_CLOCK_SKEW_SECS < now`), and crash-safe atomic compaction.
 pub struct NonceLedger {
     seen: std::collections::HashMap<[u8; 16], u64>,
     consume_ops: u64,
@@ -968,6 +1093,12 @@ pub struct NonceLedger {
     path: Option<std::path::PathBuf>,
     #[cfg(unix)]
     file: Option<std::fs::File>,
+    #[cfg(unix)]
+    file_dev: u64,
+    #[cfg(unix)]
+    file_ino: u64,
+    #[cfg(unix)]
+    file_pos: u64,
     #[cfg(unix)]
     disk_records: usize,
 }
@@ -1020,6 +1151,12 @@ impl NonceLedger {
             #[cfg(unix)]
             file: None,
             #[cfg(unix)]
+            file_dev: 0,
+            #[cfg(unix)]
+            file_ino: 0,
+            #[cfg(unix)]
+            file_pos: 0,
+            #[cfg(unix)]
             disk_records: 0,
         }
     }
@@ -1032,85 +1169,143 @@ impl NonceLedger {
     #[cfg(unix)]
     pub fn open_durable_at(path: &std::path::Path, now_unix_secs: u64) -> Result<Self, CowrieError> {
         use std::io::{Read, Seek, SeekFrom, Write};
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-        let o_nofollow = nonce_o_nofollow();
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|_| CowrieError::IoError)?;
             }
         }
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(o_nofollow)
-            .open(path)
-            .map_err(|_| CowrieError::IoError)?;
-        let meta = file.metadata().map_err(|_| CowrieError::IoError)?;
-        if !meta.file_type().is_file() || (meta.mode() & 0o077) != 0 {
-            return Err(CowrieError::InvalidContract);
-        }
+        let (mut file, guard, file_dev, file_ino) = open_and_lock_nonce_file(path)?;
 
         let mut seen = std::collections::HashMap::new();
         let mut raw = Vec::new();
         let mut disk_records = 0usize;
         let mut pruned_on_load = 0usize;
         file.read_to_end(&mut raw).map_err(|_| CowrieError::IoError)?;
+        let file_pos: u64;
         if raw.is_empty() {
             file.write_all(NONCE_LEDGER_MAGIC)
                 .map_err(|_| CowrieError::IoError)?;
-            file.sync_data().map_err(|_| CowrieError::IoError)?;
+            file.sync_all().map_err(|_| CowrieError::IoError)?;
+            nonce_fsync_parent(path);
+            file_pos = NONCE_LEDGER_MAGIC.len() as u64;
         } else {
             if raw.len() < NONCE_LEDGER_MAGIC.len() || &raw[..8] != NONCE_LEDGER_MAGIC {
                 return Err(CowrieError::BadMagic);
             }
-            let body = &raw[8..];
-            if body.len() % NONCE_RECORD_BYTES != 0 {
-                return Err(CowrieError::Truncated);
-            }
-            for chunk in body.chunks_exact(NONCE_RECORD_BYTES) {
-                disk_records += 1;
-                let mut nonce = [0u8; 16];
-                nonce.copy_from_slice(&chunk[..16]);
-                let expiry = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
-                if now_unix_secs > 0 && expiry.saturating_add(MAX_CLOCK_SKEW_SECS) < now_unix_secs {
-                    pruned_on_load += 1;
-                    continue;
-                }
-                seen.entry(nonce)
-                    .and_modify(|e| {
-                        if expiry > *e {
-                            *e = expiry;
-                        }
-                    })
-                    .or_insert(expiry);
-            }
+            let (recs, pruned) = parse_nonce_records_into(&raw[8..], now_unix_secs, &mut seen)?;
+            disk_records = recs;
+            pruned_on_load = pruned;
             file.seek(SeekFrom::End(0))
                 .map_err(|_| CowrieError::IoError)?;
+            file_pos = raw.len() as u64;
         }
         let mut ledger = Self {
             seen,
             consume_ops: 0,
             path: Some(path.to_path_buf()),
             file: Some(file),
+            file_dev,
+            file_ino,
+            file_pos,
             disk_records,
         };
-        if pruned_on_load > 0 {
-            let _ = ledger.rewrite_durable_atomic();
-        }
+        let _active_guard = if pruned_on_load > 0 {
+            match ledger.rewrite_durable_atomic_locked(guard) {
+                Ok(g2) => g2,
+                Err((_, g_orig)) => g_orig,
+            }
+        } else {
+            guard
+        };
         Ok(ledger)
     }
 
     #[cfg(unix)]
-    fn rewrite_durable_atomic(&mut self) -> Result<(), CowrieError> {
+    fn lock_existing_or_reopen(&mut self) -> Result<NonceFlockGuard, CowrieError> {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+
+        let target_path = self.path.clone().ok_or(CowrieError::InvalidContract)?;
+        if let Some(ref mut f) = self.file {
+            let guard = NonceFlockGuard::lock_ex(f.as_raw_fd())?;
+            let same_inode = match std::fs::symlink_metadata(&target_path) {
+                Ok(pmeta) => {
+                    pmeta.file_type().is_file()
+                        && (pmeta.mode() & 0o077) == 0
+                        && pmeta.dev() == self.file_dev
+                        && pmeta.ino() == self.file_ino
+                }
+                Err(_) => false,
+            };
+            if same_inode {
+                let cur_len = f.metadata().map_err(|_| CowrieError::IoError)?.len();
+                if cur_len < NONCE_LEDGER_MAGIC.len() as u64 {
+                    return Err(CowrieError::Truncated);
+                }
+                if cur_len > self.file_pos {
+                    if (cur_len - NONCE_LEDGER_MAGIC.len() as u64) % (NONCE_RECORD_BYTES as u64) != 0 {
+                        return Err(CowrieError::Truncated);
+                    }
+                    f.seek(SeekFrom::Start(self.file_pos))
+                        .map_err(|_| CowrieError::IoError)?;
+                    let mut tail = Vec::with_capacity((cur_len - self.file_pos) as usize);
+                    f.read_to_end(&mut tail).map_err(|_| CowrieError::IoError)?;
+                    let (added, _) = parse_nonce_records_into(&tail, 0, &mut self.seen)?;
+                    self.disk_records = self.disk_records.saturating_add(added);
+                    self.file_pos = cur_len;
+                } else if cur_len < self.file_pos {
+                    // External truncation on same inode: reload full file cleanly.
+                    f.seek(SeekFrom::Start(0)).map_err(|_| CowrieError::IoError)?;
+                    let mut raw = Vec::new();
+                    f.read_to_end(&mut raw).map_err(|_| CowrieError::IoError)?;
+                    if raw.len() < NONCE_LEDGER_MAGIC.len() || &raw[..8] != NONCE_LEDGER_MAGIC {
+                        return Err(CowrieError::BadMagic);
+                    }
+                    let mut reloaded = std::collections::HashMap::new();
+                    let (recs, _) = parse_nonce_records_into(&raw[8..], 0, &mut reloaded)?;
+                    self.seen = reloaded;
+                    self.disk_records = recs;
+                    self.file_pos = raw.len() as u64;
+                }
+                f.seek(SeekFrom::End(0)).map_err(|_| CowrieError::IoError)?;
+                return Ok(guard);
+            }
+            // Inode was replaced by sibling compaction rename(); drop lock & old fd before reopening.
+            drop(guard);
+            self.file = None;
+        }
+
+        let (mut f, guard, dev, ino) = open_and_lock_nonce_file(&target_path)?;
+        let mut raw = Vec::new();
+        f.read_to_end(&mut raw).map_err(|_| CowrieError::IoError)?;
+        if raw.len() < NONCE_LEDGER_MAGIC.len() || &raw[..8] != NONCE_LEDGER_MAGIC {
+            return Err(CowrieError::BadMagic);
+        }
+        let mut reloaded = std::collections::HashMap::new();
+        let (recs, _) = parse_nonce_records_into(&raw[8..], 0, &mut reloaded)?;
+        f.seek(SeekFrom::End(0)).map_err(|_| CowrieError::IoError)?;
+        self.seen = reloaded;
+        self.disk_records = recs;
+        self.file_dev = dev;
+        self.file_ino = ino;
+        self.file_pos = raw.len() as u64;
+        self.file = Some(f);
+        Ok(guard)
+    }
+
+    #[cfg(unix)]
+    fn rewrite_durable_atomic_locked(
+        &mut self,
+        old_guard: NonceFlockGuard,
+    ) -> Result<NonceFlockGuard, (CowrieError, NonceFlockGuard)> {
         use std::io::{Seek, SeekFrom, Write};
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::io::AsRawFd;
 
         let Some(ref target_path) = self.path else {
-            return Ok(());
+            return Ok(old_guard);
         };
         let parent = target_path
             .parent()
@@ -1120,16 +1315,35 @@ impl NonceLedger {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("nonces.cwnl");
-        let seq = NONCE_COMPACT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{}.{}.{}.tmp", fname, std::process::id(), seq));
 
-        let write_res = (|| -> Result<(), CowrieError> {
-            let mut tf = std::fs::OpenOptions::new()
+        let mut created: Option<(std::path::PathBuf, std::fs::File)> = None;
+        for _ in 0..64 {
+            let seq = NONCE_COMPACT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let cand = parent.join(format!(".{}.{}.{}.{:08x}.tmp", fname, std::process::id(), seq, ts));
+            match std::fs::OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(&tmp_path)
-                .map_err(|_| CowrieError::IoError)?;
+                .open(&cand)
+            {
+                Ok(f) => {
+                    created = Some((cand, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err((CowrieError::IoError, old_guard)),
+            }
+        }
+        let Some((tmp_path, mut tf)) = created else {
+            return Err((CowrieError::IoError, old_guard));
+        };
+
+        let write_res = (|| -> Result<(), CowrieError> {
             tf.write_all(NONCE_LEDGER_MAGIC)
                 .map_err(|_| CowrieError::IoError)?;
             for (nonce, expiry) in &self.seen {
@@ -1143,28 +1357,64 @@ impl NonceLedger {
         })();
 
         if let Err(e) = write_res {
+            drop(tf);
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
+            return Err((e, old_guard));
         }
+        // Acquire exclusive flock on the replacement inode BEFORE atomic rename() so any peer
+        // opening the new path immediately serializes cleanly behind this compaction.
+        let new_guard = match NonceFlockGuard::lock_ex(tf.as_raw_fd()) {
+            Ok(g) => g,
+            Err(e) => {
+                drop(tf);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err((e, old_guard));
+            }
+        };
         if std::fs::rename(&tmp_path, target_path).is_err() {
+            drop(new_guard);
+            drop(tf);
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(CowrieError::IoError);
+            return Err((CowrieError::IoError, old_guard));
         }
-        if let Ok(df) = std::fs::File::open(parent) {
-            let _ = df.sync_all();
-        }
-        let mut reopened = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(nonce_o_nofollow())
-            .open(target_path)
-            .map_err(|_| CowrieError::IoError)?;
-        reopened
-            .seek(SeekFrom::End(0))
-            .map_err(|_| CowrieError::IoError)?;
-        self.file = Some(reopened);
+        nonce_fsync_parent(target_path);
+        let Ok(tmeta) = tf.metadata() else {
+            drop(old_guard);
+            self.file = Some(tf);
+            return Err((CowrieError::IoError, new_guard));
+        };
+        let _ = tf.seek(SeekFrom::End(0));
+        // Unlock old inode strictly BEFORE replacing self.file (keeps old fd open during LOCK_UN).
+        drop(old_guard);
+        self.file = Some(tf);
+        self.file_dev = tmeta.dev();
+        self.file_ino = tmeta.ino();
+        self.file_pos = (NONCE_LEDGER_MAGIC.len() + self.seen.len() * NONCE_RECORD_BYTES) as u64;
         self.disk_records = self.seen.len();
-        Ok(())
+        Ok(new_guard)
+    }
+
+    #[cfg(unix)]
+    fn prune_expired_locked(
+        &mut self,
+        now_unix_secs: u64,
+        guard: NonceFlockGuard,
+    ) -> (usize, NonceFlockGuard) {
+        if now_unix_secs == 0 {
+            return (0, guard);
+        }
+        let before = self.seen.len();
+        self.seen
+            .retain(|_, expiry| expiry.saturating_add(MAX_CLOCK_SKEW_SECS) >= now_unix_secs);
+        let removed = before.saturating_sub(self.seen.len());
+        let dead = self.disk_records.saturating_sub(self.seen.len());
+        if dead >= NONCE_COMPACT_MIN_DEAD && dead.saturating_mul(2) >= self.disk_records {
+            match self.rewrite_durable_atomic_locked(guard) {
+                Ok(g2) => return (removed, g2),
+                Err((_, g_orig)) => return (removed, g_orig),
+            }
+        }
+        (removed, guard)
     }
 
     /// Prune all in-memory nonces whose `expiry + MAX_CLOCK_SKEW_SECS < now_unix_secs`.
@@ -1173,26 +1423,36 @@ impl NonceLedger {
         if now_unix_secs == 0 {
             return 0;
         }
+        #[cfg(unix)]
+        if self.path.is_some() {
+            if let Ok(guard) = self.lock_existing_or_reopen() {
+                let (removed, _g) = self.prune_expired_locked(now_unix_secs, guard);
+                return removed;
+            }
+        }
         let before = self.seen.len();
         self.seen
             .retain(|_, expiry| expiry.saturating_add(MAX_CLOCK_SKEW_SECS) >= now_unix_secs);
-        let removed = before.saturating_sub(self.seen.len());
-        #[cfg(unix)]
-        if self.file.is_some() {
-            let dead = self.disk_records.saturating_sub(self.seen.len());
-            if dead >= NONCE_COMPACT_MIN_DEAD && dead.saturating_mul(2) >= self.disk_records {
-                let _ = self.rewrite_durable_atomic();
-            }
-        }
-        removed
+        before.saturating_sub(self.seen.len())
     }
 
     /// Prune expired nonces and force crash-safe atomic compaction of the on-disk `CWNL0002` file.
     #[cfg(unix)]
     pub fn compact_durable(&mut self, now_unix_secs: u64) -> Result<usize, CowrieError> {
-        let removed = self.prune_expired(now_unix_secs);
-        if self.file.is_some() && self.disk_records != self.seen.len() {
-            self.rewrite_durable_atomic()?;
+        if self.path.is_none() {
+            return Ok(self.prune_expired(now_unix_secs));
+        }
+        let guard = self.lock_existing_or_reopen()?;
+        let before = self.seen.len();
+        if now_unix_secs > 0 {
+            self.seen
+                .retain(|_, expiry| expiry.saturating_add(MAX_CLOCK_SKEW_SECS) >= now_unix_secs);
+        }
+        let removed = before.saturating_sub(self.seen.len());
+        if self.disk_records != self.seen.len() {
+            let _g2 = self
+                .rewrite_durable_atomic_locked(guard)
+                .map_err(|(e, _)| e)?;
         }
         Ok(removed)
     }
@@ -1212,185 +1472,63 @@ impl NonceLedger {
     /// Atomically reject reuse and durably persist the consumed nonce before returning `Ok(())`.
     /// Periodically prunes expired wall-clock entries (`expiry + MAX_CLOCK_SKEW_SECS < now`).
     pub fn consume(&mut self, nonce: [u8; 16], expiry_unix_secs: u64) -> Result<(), CowrieError> {
-        if is_all_zero_16(&nonce) || self.seen.contains_key(&nonce) {
+        self.consume_at(nonce, expiry_unix_secs, current_unix_secs())
+    }
+
+    /// Atomically reject reuse and durably persist the consumed nonce using caller-supplied
+    /// `now_unix_secs` for periodic expiry pruning (prevents wall-clock skew premature pruning).
+    pub fn consume_at(
+        &mut self,
+        nonce: [u8; 16],
+        expiry_unix_secs: u64,
+        now_unix_secs: u64,
+    ) -> Result<(), CowrieError> {
+        if is_all_zero_16(&nonce) {
             return Err(CowrieError::AuthMacMismatch);
         }
-        self.consume_ops = self.consume_ops.wrapping_add(1);
-        if self.consume_ops % NONCE_PRUNE_INTERVAL == 0 {
-            let now_wall = current_unix_secs();
-            if now_wall > 0 && expiry_unix_secs.saturating_add(DEFAULT_MAX_CAP_TTL_SECS) >= now_wall {
-                let _ = self.prune_expired(now_wall);
-            }
-        }
         #[cfg(unix)]
-        if let Some(ref mut f) = self.file {
-            use std::io::Write;
+        if self.path.is_some() {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut guard = self.lock_existing_or_reopen()?;
+            if self.seen.contains_key(&nonce) {
+                return Err(CowrieError::AuthMacMismatch);
+            }
+            self.consume_ops = self.consume_ops.wrapping_add(1);
+            if self.consume_ops % NONCE_PRUNE_INTERVAL == 0
+                && now_unix_secs > 0
+                && expiry_unix_secs.saturating_add(DEFAULT_MAX_CAP_TTL_SECS) >= now_unix_secs
+            {
+                let (_, g2) = self.prune_expired_locked(now_unix_secs, guard);
+                guard = g2;
+            }
+            let f = self.file.as_mut().ok_or(CowrieError::IoError)?;
             let mut rec = [0u8; NONCE_RECORD_BYTES];
             rec[..16].copy_from_slice(&nonce);
             rec[16..24].copy_from_slice(&expiry_unix_secs.to_le_bytes());
-            f.write_all(&rec).map_err(|_| CowrieError::IoError)?;
-            f.sync_data().map_err(|_| CowrieError::IoError)?;
+            let pre_offset = f.stream_position().map_err(|_| CowrieError::IoError)?;
+            if f.write_all(&rec).is_err() || f.sync_data().is_err() {
+                let _ = f.set_len(pre_offset);
+                let _ = f.seek(SeekFrom::Start(pre_offset));
+                return Err(CowrieError::IoError);
+            }
+            self.file_pos = pre_offset.saturating_add(NONCE_RECORD_BYTES as u64);
             self.disk_records = self.disk_records.saturating_add(1);
+            self.seen.insert(nonce, expiry_unix_secs);
+            drop(guard);
+            return Ok(());
+        }
+
+        if self.seen.contains_key(&nonce) {
+            return Err(CowrieError::AuthMacMismatch);
+        }
+        self.consume_ops = self.consume_ops.wrapping_add(1);
+        if self.consume_ops % NONCE_PRUNE_INTERVAL == 0
+            && now_unix_secs > 0
+            && expiry_unix_secs.saturating_add(DEFAULT_MAX_CAP_TTL_SECS) >= now_unix_secs
+        {
+            let _ = self.prune_expired(now_unix_secs);
         }
         self.seen.insert(nonce, expiry_unix_secs);
         Ok(())
-    }
-}
-
-/// Verifier-minted single-use challenge for stateless/O(1)-memory V2 capability verification.
-/// Replay is impossible by construction: the verifier mints an HMAC-bound challenge nonce at a
-/// strictly monotonic epoch and burns the active challenge immediately on verification or rotation.
-#[derive(Clone, Debug)]
-pub struct IssuedChallenge {
-    pub epoch: u64,
-    pub nonce: [u8; 16],
-    pub issued_at_unix_secs: u64,
-    pub expiry_unix_secs: u64,
-    pub binding_mac: [u8; 32],
-}
-
-pub struct StatelessChallengeVerifier {
-    secret: [u8; 32],
-    epoch: u64,
-    active: Option<IssuedChallenge>,
-}
-
-impl StatelessChallengeVerifier {
-    pub fn new(verifier_secret: [u8; 32]) -> Self {
-        Self {
-            secret: verifier_secret,
-            epoch: 0,
-            active: None,
-        }
-    }
-
-    fn compute_binding_mac(
-        secret: &[u8; 32],
-        epoch: u64,
-        issued_at: u64,
-        expiry: u64,
-        tool_name: &str,
-        args_hash: &[u8; 32],
-        destination: &str,
-        session_id: &str,
-    ) -> [u8; 32] {
-        let mut msg = Vec::with_capacity(
-            CHALLENGE_V2_DOMAIN.len()
-                + 8
-                + 8
-                + 8
-                + 32
-                + 12
-                + tool_name.len()
-                + destination.len()
-                + session_id.len(),
-        );
-        msg.extend_from_slice(CHALLENGE_V2_DOMAIN);
-        msg.extend_from_slice(&epoch.to_le_bytes());
-        msg.extend_from_slice(&issued_at.to_le_bytes());
-        msg.extend_from_slice(&expiry.to_le_bytes());
-        msg.extend_from_slice(args_hash);
-        msg.extend_from_slice(&(tool_name.len() as u32).to_le_bytes());
-        msg.extend_from_slice(tool_name.as_bytes());
-        msg.extend_from_slice(&(destination.len() as u32).to_le_bytes());
-        msg.extend_from_slice(destination.as_bytes());
-        msg.extend_from_slice(&(session_id.len() as u32).to_le_bytes());
-        msg.extend_from_slice(session_id.as_bytes());
-        crate::sha256::hmac_sha256(secret, &msg)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn issue_challenge(
-        &mut self,
-        tool_name: &str,
-        args_hash: &[u8; 32],
-        destination: &str,
-        session_id: &str,
-        now_unix_secs: u64,
-        ttl_secs: u64,
-    ) -> Result<IssuedChallenge, CowrieError> {
-        if tool_name.is_empty() || destination.is_empty() || session_id.is_empty() {
-            return Err(CowrieError::InvalidContract);
-        }
-        let ttl = ttl_secs.clamp(1, DEFAULT_MAX_CAP_TTL_SECS);
-        let expiry = now_unix_secs.saturating_add(ttl);
-        self.epoch = self.epoch.wrapping_add(1).max(1);
-        let mac = Self::compute_binding_mac(
-            &self.secret,
-            self.epoch,
-            now_unix_secs,
-            expiry,
-            tool_name,
-            args_hash,
-            destination,
-            session_id,
-        );
-        let mut nonce = [0u8; 16];
-        nonce.copy_from_slice(&mac[..16]);
-        if is_all_zero_16(&nonce) {
-            nonce[0] = 1;
-        }
-        let chal = IssuedChallenge {
-            epoch: self.epoch,
-            nonce,
-            issued_at_unix_secs: now_unix_secs,
-            expiry_unix_secs: expiry,
-            binding_mac: mac,
-        };
-        self.active = Some(chal.clone());
-        Ok(chal)
-    }
-
-    /// Consume the active verifier-issued challenge and strictly verify the V2 capability token.
-    /// Any attempt to replay the token fails immediately because the active slot is burned and epoch rotated.
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_and_consume(
-        &mut self,
-        token: &CapabilityTokenV2,
-        owner_pubkey: &[u8; 32],
-        expected_target_cid: &[u8; 34],
-        expected_action: ToolAction,
-        expected_tool_name: &str,
-        expected_args_hash: &[u8; 32],
-        expected_destination: &str,
-        expected_session_id: &str,
-        now_unix_secs: u64,
-        max_ttl_secs: u64,
-    ) -> Result<(), CowrieError> {
-        let Some(chal) = self.active.take() else {
-            return Err(CowrieError::AuthMacMismatch);
-        };
-        // Rotate epoch immediately regardless of outcome so the burned challenge can never match again.
-        self.epoch = self.epoch.wrapping_add(1).max(1);
-        if now_unix_secs > chal.expiry_unix_secs {
-            return Err(CowrieError::AuthMacMismatch);
-        }
-        if !ct_eq_16(&token.nonce, &chal.nonce) {
-            return Err(CowrieError::AuthMacMismatch);
-        }
-        let recomputed_mac = Self::compute_binding_mac(
-            &self.secret,
-            chal.epoch,
-            chal.issued_at_unix_secs,
-            chal.expiry_unix_secs,
-            expected_tool_name,
-            expected_args_hash,
-            expected_destination,
-            expected_session_id,
-        );
-        if !ct_eq_32(&recomputed_mac, &chal.binding_mac) {
-            return Err(CowrieError::AuthMacMismatch);
-        }
-        token.verify(
-            owner_pubkey,
-            expected_target_cid,
-            expected_action,
-            expected_tool_name,
-            expected_args_hash,
-            expected_destination,
-            expected_session_id,
-            now_unix_secs,
-            max_ttl_secs,
-        )
     }
 }

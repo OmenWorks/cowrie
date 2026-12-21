@@ -1,8 +1,6 @@
 //! Step 5 programmatic container builders using `cowrie-core`'s real writers (zero hand-rolled bytes):
 //!   - CWRF shard (multi-frame, tensors absent and present) via `build_shard_16kb`
 //!   - CWSP StatePage (unsigned and HMAC-signed) via `save_statepage_atomic_ext_opts`
-//!   - CWIV index (k=2 clusters, dim=8) via `write_colocated_ivf_shard`
-//!   - CWZM zone map (4 sorted records) via `write_zoned_shard`
 //!   - CWAL log (4 records including a tombstone) via `WalStore::{open,append_frame,append_tombstone}`
 //!
 //! Each builder parses the emitted container's own header/directory to derive exact padding (slack)
@@ -12,11 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cowrie_core::canonical::{encode_frame, Value, DTYPE_F32, DTYPE_I8};
-use cowrie_core::ivf::{write_colocated_ivf_shard, VecMeta};
 use cowrie_core::sha256::{content_address, sha256, to_hex};
 use cowrie_core::shard::{build_shard_16kb, checked_align_16kb, save_statepage_atomic_ext_opts, PAGE_ALIGN};
 use cowrie_core::wal::WalStore;
-use cowrie_core::zonemap::{write_zoned_shard, ZonedRecord};
 use cowrie_core::trust::{AUTH_VERIFIED_TOOL, EPI_OBSERVED};
 
 use crate::json::escape_json_str;
@@ -218,110 +214,6 @@ pub fn derive_cwsp_padding_ranges(buf: &[u8]) -> Vec<PaddingRange> {
     ranges
 }
 
-/// Parse CWIV header + TOC entries to derive all 4 alignment slack regions (header, centroids, TOC, clusters).
-pub fn derive_cwiv_padding_ranges(buf: &[u8]) -> Vec<PaddingRange> {
-    assert!(buf.len() >= PAGE_ALIGN && &buf[0..4] == b"CWIV");
-    let k = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-    let dim = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
-    let off_cent = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
-    let off_toc = u64::from_le_bytes(buf[24..32].try_into().unwrap()) as usize;
-
-    let mut ranges = Vec::new();
-    if off_cent > 32 {
-        ranges.push(PaddingRange {
-            name: "hdr_pad".to_string(),
-            start: 32,
-            end: off_cent,
-        });
-    }
-    let cent_end = off_cent + k * dim;
-    if off_toc > cent_end {
-        ranges.push(PaddingRange {
-            name: "cent_pad".to_string(),
-            start: cent_end,
-            end: off_toc,
-        });
-    }
-    let toc_end = off_toc + k * 24;
-    let mut first_blk = buf.len();
-    let per_vec = dim + 16;
-    let mut cluster_pads = Vec::new();
-    for c in 0..k {
-        let e = off_toc + c * 24;
-        let disk_off = u64::from_le_bytes(buf[e..e + 8].try_into().unwrap()) as usize;
-        let disk_len = u64::from_le_bytes(buf[e + 8..e + 16].try_into().unwrap()) as usize;
-        let vec_count = u32::from_le_bytes(buf[e + 16..e + 20].try_into().unwrap()) as usize;
-        first_blk = first_blk.min(disk_off);
-        let used_end = disk_off + vec_count * per_vec;
-        let blk_end = disk_off + disk_len;
-        if blk_end > used_end {
-            cluster_pads.push(PaddingRange {
-                name: format!("cluster{}_pad", c),
-                start: used_end,
-                end: blk_end,
-            });
-        }
-    }
-    if first_blk > toc_end {
-        ranges.push(PaddingRange {
-            name: "toc_pad".to_string(),
-            start: toc_end,
-            end: first_blk,
-        });
-    }
-    ranges.extend(cluster_pads);
-    ranges
-}
-
-/// Parse CWZM header + data page directories to derive header slack, data page slack, and zonemap tail slack.
-pub fn derive_cwzm_padding_ranges(buf: &[u8]) -> Vec<PaddingRange> {
-    assert!(buf.len() >= PAGE_ALIGN && &buf[0..4] == b"CWZM");
-    let page_count = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-    let pages_off = u64::from_le_bytes(buf[24..32].try_into().unwrap()) as usize;
-    let zonemap_off = u64::from_le_bytes(buf[32..40].try_into().unwrap()) as usize;
-    let zm_raw_bytes = u64::from_le_bytes(buf[40..48].try_into().unwrap()) as usize;
-
-    let mut ranges = vec![
-        PaddingRange {
-            name: "hdr_reserved_12_16".to_string(),
-            start: 12,
-            end: 16,
-        },
-        PaddingRange {
-            name: "hdr_pad".to_string(),
-            start: 82,
-            end: pages_off,
-        },
-    ];
-    for p in 0..page_count {
-        let p_base = pages_off + p * PAGE_ALIGN;
-        let cnt = u16::from_le_bytes([buf[p_base], buf[p_base + 1]]) as usize;
-        let mut max_end = 4 + cnt * 20;
-        for j in 0..cnt {
-            let s = p_base + 4 + j * 20;
-            let roff = u16::from_le_bytes([buf[s + 16], buf[s + 17]]) as usize;
-            let flen = u16::from_le_bytes([buf[s + 18], buf[s + 19]]) as usize;
-            max_end = max_end.max(roff + flen);
-        }
-        if PAGE_ALIGN > max_end {
-            ranges.push(PaddingRange {
-                name: format!("data_page{}_pad", p),
-                start: p_base + max_end,
-                end: p_base + PAGE_ALIGN,
-            });
-        }
-    }
-    let zm_end = zonemap_off + zm_raw_bytes;
-    if buf.len() > zm_end {
-        ranges.push(PaddingRange {
-            name: "zonemap_tail_pad".to_string(),
-            start: zm_end,
-            end: buf.len(),
-        });
-    }
-    ranges
-}
-
 /// Parse CWAL header + CWLR record headers to derive per-record reserved 3-byte slack ranges & offsets.
 pub fn derive_cwal_layout(buf: &[u8]) -> (Vec<PaddingRange>, Vec<(usize, u8, usize)>) {
     assert!(buf.len() >= 32 && &buf[0..4] == b"CWAL");
@@ -345,7 +237,7 @@ pub fn derive_cwal_layout(buf: &[u8]) -> (Vec<PaddingRange>, Vec<(usize, u8, usi
     (ranges, records)
 }
 
-/// Build all 7 valid Step 5 container seeds using `cowrie-core`'s real writers.
+/// Build all 5 valid Step 5 container seeds using `cowrie-core`'s real writers.
 pub fn build_all_container_seeds() -> Vec<BuiltContainerSeed> {
     let mut out = Vec::new();
 
@@ -525,92 +417,7 @@ pub fn build_all_container_seeds() -> Vec<BuiltContainerSeed> {
         });
     }
 
-    // 5. CWIV index (small k=2, dim=8, >=2 clusters)
-    {
-        let seed: u64 = 0xC05E_0005;
-        let dim: u32 = 8;
-        let centroids: Vec<i8> = vec![
-            10, 20, 30, 40, 10, 20, 30, 40,
-            -10, -20, -30, -40, -10, -20, -30, -40,
-        ];
-        let c0_embs: Vec<i8> = vec![
-            12, 18, 31, 39, 11, 19, 29, 41,
-            9, 21, 28, 42, 8, 22, 32, 38,
-        ];
-        let c0_metas: Vec<VecMeta> = vec![
-            VecMeta { orig_id: 1001, scale: 0.5, conf: 0.95, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] },
-            VecMeta { orig_id: 1002, scale: 0.5, conf: 0.85, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] },
-        ];
-        let c1_embs: Vec<i8> = vec![
-            -11, -19, -29, -41, -12, -18, -31, -39,
-            -9, -21, -32, -38, -8, -22, -28, -42,
-            -10, -20, -30, -40, -10, -20, -30, -40,
-        ];
-        let c1_metas: Vec<VecMeta> = vec![
-            VecMeta { orig_id: 2001, scale: 0.25, conf: 0.90, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] },
-            VecMeta { orig_id: 2002, scale: 0.25, conf: 0.80, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] },
-            VecMeta { orig_id: 2003, scale: 0.25, conf: 0.75, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] },
-        ];
-        let clusters: Vec<(&[i8], &[VecMeta])> = vec![(&c0_embs, &c0_metas), (&c1_embs, &c1_metas)];
-        let tmp = temp_file_path("cwiv_2cluster", "cwiv");
-        let _total = write_colocated_ivf_shard(&tmp, dim, &centroids, &clusters).unwrap();
-        let raw = std::fs::read(&tmp).unwrap();
-        let _ = std::fs::remove_file(&tmp);
-        let padding_ranges = derive_cwiv_padding_ranges(&raw);
-        let sha256_hex = to_hex(&sha256(&raw));
-        out.push(BuiltContainerSeed {
-            seed_id: "cwiv_2cluster".to_string(),
-            container: "cwiv".to_string(),
-            writer_fn: "cowrie_core::ivf::write_colocated_ivf_shard".to_string(),
-            seed,
-            raw,
-            sha256_hex,
-            hmac_key: None,
-            padding_ranges,
-        });
-    }
-
-    // 6. CWZM zone map (4 sorted records)
-    {
-        let seed: u64 = 0xC05E_0006;
-        let frames: Vec<Vec<u8>> = (0..4i64)
-            .map(|i| {
-                encode_frame(
-                    &Value::Map(vec![
-                        ("k".into(), Value::Int((i + 1) * 10)),
-                        ("msg".into(), Value::Str(format!("row-{}", i))),
-                    ]),
-                    AUTH_VERIFIED_TOOL,
-                    EPI_OBSERVED,
-                )
-                .unwrap()
-            })
-            .collect();
-        let mut recs = vec![
-            ZonedRecord { primary_key: 30, secondary_val: 200, frame: &frames[2] },
-            ZonedRecord { primary_key: 10, secondary_val: 100, frame: &frames[0] },
-            ZonedRecord { primary_key: 40, secondary_val: 150, frame: &frames[3] },
-            ZonedRecord { primary_key: 20, secondary_val: 50, frame: &frames[1] },
-        ];
-        let tmp = temp_file_path("cwzm_zoned", "cwzm");
-        let _ = write_zoned_shard(&tmp, &mut recs).unwrap();
-        let raw = std::fs::read(&tmp).unwrap();
-        let _ = std::fs::remove_file(&tmp);
-        let padding_ranges = derive_cwzm_padding_ranges(&raw);
-        let sha256_hex = to_hex(&sha256(&raw));
-        out.push(BuiltContainerSeed {
-            seed_id: "cwzm_zoned".to_string(),
-            container: "cwzm".to_string(),
-            writer_fn: "cowrie_core::zonemap::write_zoned_shard".to_string(),
-            seed,
-            raw,
-            sha256_hex,
-            hmac_key: None,
-            padding_ranges,
-        });
-    }
-
-    // 7. CWAL log (4 records: frame0, frame1, tombstone(frame0), frame2 -> >=3 records with a tombstone)
+    // 5. CWAL log (4 records: frame0, frame1, tombstone(frame0), frame2 -> >=3 records with a tombstone)
     {
         let seed: u64 = 0xC05E_0007;
         let f0 = encode_frame(&Value::Str("wal-rec-0".into()), AUTH_VERIFIED_TOOL, EPI_OBSERVED).unwrap();

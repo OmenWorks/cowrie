@@ -1,17 +1,18 @@
-# Cowrie Wire & AI Container Specification (v1.3.0)
+# Cowrie Wire & AI Container Specification (v2.0.0)
 
-**Status:** Frozen v1.3.0 wire spec (`2026-11-30`; runtime release `v1.3.1`) — 100% Plane A `COWR v1` golden-CID compatible; adds `COWRIE_CAP_V2` single-use scoped capability tokens (with mandatory `COWRIE_DECLASSIFY_V1` downgrade rejection), deterministic multi-CID session taint roots (`COWRIE_TAINT_SET_V1`), tiered Autonomy Leases (`COWRIE_LEASE_V1`, `crates/cowrie-core/src/lease.rs`), durable `CWNL0002` nonce ledger with skew-guarded expiry pruning, `StatelessChallengeVerifier` (`COWRIE_CHAL_V2`), offline-verifiable `CWRF` `EvidenceBundle` + `TrustBundle` audit packages (`cowrie verify-bundle`), fail-closed StatePage C-ABI pins + O(1) header probe (`cowrie_statepage_probe_header`), bounded JSON parser & MCP stdio framing, and **40 Lean 4 theorems** (26 Lean kernel mutants + 16 constructive refutations, `formal/lean/`) on top of all `v1.2` formats (`CWZM`, `.cwwal`, `LiveIvfStore`, 4-runtime KV/StatePage parity, zero-import `wasm32-unknown-unknown`).
+**Status:** Wire specification for the zero-dependency Rust/WASM workspace (`crates/cowrie-core`, `crates/cowrie-lease`, `crates/cowrie-cli`) — 100% Plane A `COWR v1` golden-CID compatible; adds the **Omen–Minsky v2 Three-Lifetime Seam** (`CWSP v2` Tier-2 hibernation with geometry & taint root fields, `FrameTaintScope` Two-Level Physical Quarantine, `CWNL0002` `NonceLedger` C-ABI, cached full-file SHA-256 `cowrie_model_fingerprint_full`, and `CWRF` Lifetime III read-only NVMe adapter packs), splits `cowrie-lease` (`COWRIE_LEASE_V1`) into its own zero-dependency workspace crate, makes `B2-b` virtualization opt-in (`default = 0`; `>= 64 KB` large-log / Spill Arena mode), retains `COWRIE_CAP_V2` + `COWRIE_TAINT_SET_V1` + offline `EvidenceBundle`/`TrustBundle` + **40 Lean 4 theorems** (`formal/lean/`, `1,664`-vector Lean 4 <-> WASM lockstep), and prunes deprecated `CWIV`/`CWZM`, Bend, `StatelessChallengeVerifier`, and dead V1 C-ABI stubs.
 **Lineage:** Successor to legacy `Neumenon/cowrie-legacy` canonical codec, re-architected for tri-consumer AI runtimes.
-**Scope:** Bijective canonical binary frames (`Plane A`), deterministic progressive attention lenses (`Plane B`), 16 KB-aligned zero-copy tensor / `StatePage` / co-located IVF arenas (`Plane C`), and out-of-band authority + causal taint + `Ed25519` `COWRIE_CAP_V2` capabilities + `EvidenceBundle` offline audit chains + 16 KB Zone-Maps + RFC 6962 Merkle seals (`Plane D`).
+**Scope:** Bijective canonical binary frames (`Plane A`), deterministic progressive attention lenses (`Plane B`), 16 KB-aligned zero-copy tensor / `StatePage` / Lifetime III adapter-pack arenas (`Plane C`), and out-of-band authority + causal taint + Two-Level Physical Quarantine + `Ed25519` `COWRIE_CAP_V2` capabilities + `COWRIE_LEASE_V1` Autonomy Leases + `EvidenceBundle` offline audit chains + RFC 6962 Merkle seals (`Plane D`).
 
 ---
 
 ## 1. Architectural Principles
 
 - **CoreHash** commits strictly to `Plane A` canonical bytes, raw `Plane C` data payloads, and `Plane D` trust metadata.
-- **Satellites** (`StatePages`, model embeddings, learned `R0` synopses, `CWIV` vector clusters) are bound to `(core_hash, model_sha, runtime_id, kv_quant, ssm_dtype)` outside `CoreHash`, preserving permanent document CIDs across model upgrades.
+- **Satellites** (`StatePages`, model embeddings, learned `R0` synopses) are bound to `(core_hash, model_sha, runtime_id, kv_quant, ssm_dtype)` outside `CoreHash`, preserving permanent document CIDs across model upgrades.
 - **Transport Compression** (`zstd`, `lz4`) operates at the transport layer outside canonical frame identity (`flags == 0x00`).
 - **Universal Page Alignment:** `PAGE_ALIGN = 16,384` bytes (`align_log2 = 14`), matching Apple Silicon 16 KB Unified Memory pages, Linux 4×4 KB NVMe/`O_DIRECT` DMA pages, Android ARM64 16 KB pages, and 256×64 B SIMD cache lines.
+- **Workspace Crate Split (`Cargo.lock == {cowrie-core, cowrie-lease, cowrie-cli}`):** Zero third-party Rust crates. `cowrie-core` (`libcowrie_core`, `cowrie_core.wasm`) carries wire, Merkle, StatePage, WAL, lenses, `Ed25519`/`CWNL0002`, `FrameTaintScope`, and `EvidenceBundle`. `cowrie-lease` (`libcowrie_lease`, `crates/cowrie-lease/include/cowrie_lease.h`) owns `COWRIE_LEASE_V1` tiered autonomy leases, workspace path policy, T1 snapshots/rollback, and revocations so `cowrie_core.wasm` stays compact with zero host imports.
 
 ---
 
@@ -64,14 +65,16 @@ Fixed 8-byte canonical frame header carrying out-of-band trust and epistemic byt
 
 ---
 
-## 3. Shard Containers (`CWRF`, `CWZM`, `CWAL`) & Plane C Layouts
+## 3. Shard Containers (`CWRF`, `CWSP`, `CWAL`) & Three-Lifetime Plane C Layouts
+
+> **Pruned formats:** Deprecated `CWIV` (co-located IVF-INT8 / `LiveIvfStore`) and `CWZM` (16 KB scalar Zone-Maps) have been removed from `cowrie-core`. Bit `0x0002` in `CWRF` header `flags` remains legacy-reserved and is rejected fail-closed (`ERR_INVALID_CONTRACT`).
 
 ### 3.1 Fixed 64-Byte `CWRF` Shard Header
 ```
 [0..4)    magic        = "CWRF"
 [4]       version      = 1
 [5]       align_log2   = 14          // 2^14 = 16,384 B strictly
-[6..8)    flags        = uint16 LE   // bit 0: StatePage shard; bit 1: Co-located IVF-INT8 shard; reserved bits = 0
+[6..8)    flags        = uint16 LE   // bit 0: StatePage shard; bit 1 & higher: reserved (rejected)
 [8..12)   frame_count  = uint32 LE
 [12..16)  tensor_count = uint32 LE
 [16..24)  plane_a_off  = uint64 LE   // = 64
@@ -92,34 +95,41 @@ At `footer_off`:
    - Tensor-bearing shards (`T > 0`): `0x12 0x20 || SHA-256(0x04 || uvarint(F) || frame_tree || uvarint(T) || tensor_tree)`
 4. 12-byte EOF trailer: `footer_off: u64 LE || "CWRF"`.
 
-### 3.3 Plane C Profile A — Hybrid SSM+KV `StatePage` (`CWSP`, `flags & 0x01`)
-Stores live recurrent SSM + attention KV state at `offset % 16384 == 0`, paired with a `276`-byte `CWSP` descriptor inside Page 0 (`[64..340)`):
-- `model_sha` (64 lowercase hex chars via `cowrie_model_fingerprint`: full-file SHA-NI for `<= 16 MiB`; `file_size + 64 × 64 KiB` strided windows for `> 16 MiB`)
-- `doc_cid` (eternal `CoreHash` or block-aligned prefix digest, 64 lowercase hex chars)
-- `runtime_id` (`[288..304)`, up to 16 ASCII bytes: `"llama.cpp"`, `"eureka-llm"`, `"eureka-creative"`, `"vllm-v1"`; when a caller specifies a non-empty `expected_runtime_id`, an empty or mismatched file `runtime_id` MUST fail closed with `ERR_RUNTIME_MISMATCH`) + `layout_ver: u16` (`[304..306)`)
-- `ctx_tokens`, `kv_quant` (`0 = FP16`, `1 = Q4_0`, `2 = Q8_0/INT8`, `3 = F32`, `10 = BF16`, `11 = U8`, `12 = FP8 E4M3`, `13 = FP8 E5M2`, `14 = other`), `ssm_dtype` (`0 = FP16`, `1 = BF16`, `2 = FP32`)
-- `hash_mode` (`0 = flat SHA-256`, `1 = parallel 4 MiB chunked RFC 6962 Merkle SHA-256` over bounded `WorkerPool`, accelerated by x86_64 `SHA-NI` and ARMv8 `SHA2`)
-- Optional **RFC 2104 HMAC-SHA256** tag (`[308..340)`, `hmac_flag = 1` at `page0[75]` when `COWRIE_HMAC_KEY` is configured)
-- **HMAC Error Precedence:** When `hmac_flag == 1` (or caller provides an HMAC key), RFC 2104 `HMAC-SHA256` verification over Page-0 `[0..308)` MUST execute on a stack-snapshotted copy BEFORE semantic header parsing (`ERR_AUTH_MAC_MISMATCH` precedes `ERR_INVALID_CONTRACT` / `ERR_MODEL_MISMATCH`).
-- **Fail-Closed C-ABI Pins (`v1.3`):** `cowrie_statepage_open_strict` and `cowrie_statepage_verify_bytes` require non-empty `expected_model_sha`, `expected_doc_cid`, and `expected_runtime_id`, and reject `verify_hash == 0` with `ERR_INVALID_CONTRACT` (legacy unpinned `cowrie_statepage_open*` wrappers fail closed with `ERR_INVALID_CONTRACT`). For scheduler prefix-match lookups that do not read KV tensor payload bytes, `cowrie_statepage_probe_header` performs an O(1) read-only verification of Page 0 + 94-byte EOF trailer + HMAC + pins via `pread` without mapping payload bytes; full payload Merkle verification runs unconditionally once on worker load (`cowrie_statepage_open_strict`).
-- Supports both zero-copy `mmap` (`MappedStatePage`) and 16 KB-aligned `O_DIRECT` into double-buffered `cudaHostAlloc` pinned memory overlapped with dual-stream `cudaMemcpyAsync`.
+### 3.3 Lifetime I — Hybrid SSM+KV `StatePage` (`CWSP` v1 & `CWSP` v2, `flags & 0x01`)
+Stores live recurrent SSM + attention KV state (and Minsky Tier-2 hibernation pages) at `offset % 16384 == 0`, paired with a `CWSP` descriptor inside Page 0:
+- **Model Fingerprints (`cowrie_model_fingerprint_full` vs `cowrie_model_fingerprint`):**
+  - `cowrie_model_fingerprint_full` (`fingerprint_model_file_full_cached`): cryptographic **100% full-file SHA-256** (`O_NOFOLLOW`) cached process-wide by `(dev, ino, size, mtime_sec, mtime_nsec)` — use for security-critical model identity pins and Lifetime III adapter verification.
+  - `cowrie_model_fingerprint`: fast **non-cryptographic** strided cache key (`file_size + 64 × 64 KiB` windows for `> 16 MiB`; full SHA-256 for `<= 16 MiB`) suitable only for local cache-key indexing.
+- **Common Descriptor Fields:**
+  - `doc_cid` (eternal `CoreHash` or block-aligned prefix digest, 64 lowercase hex chars)
+  - `runtime_id` (`[288..304)`, up to 16 ASCII bytes: `"llama.cpp"`, `"eureka-llm"`, `"eureka-creative"`, `"vllm-v1"`; non-empty `expected_runtime_id` fails closed on empty/mismatched file `runtime_id` with `ERR_RUNTIME_MISMATCH`)
+  - `ctx_tokens`, `kv_quant` (`0 = FP16`, `1 = Q4_0`, `2 = Q8_0/INT8`, `3 = F32`, `10 = BF16`, `11 = U8`, `12 = FP8_E4M3`, `13 = FP8_E5M2`, `14 = OTHER`), `ssm_dtype` (`0 = FP16`, `1 = BF16`, `2 = FP32`, `3 = NONE_PURE_ATTN`, `4 = Q8_0_SPLIT`, `5 = HYBRID_Q8`)
+  - `hash_mode` (`0 = flat SHA-256`, `1 = parallel 4 MiB chunked RFC 6962 Merkle SHA-256` over bounded `WorkerPool`, accelerated by x86_64 `SHA-NI` and ARMv8 `SHA2`)
+- **`CWSP v1` (`plane_a_len = 276`, `[64..340)`):**
+  - `[76..80)` and `[306..308)` reserved zero; `[304..306)` `layout_ver`; `[308..340)` optional RFC 2104 `HMAC-SHA256(key, page0[0..308])` (`hmac_flag = 1` at `page0[75]`); `[340..16384)` strictly zero.
+- **`CWSP v2` (`plane_a_len = 308`, `[64..372)`, `layout_ver = 2` — Tier-2 Minsky Hibernation):**
+  - `[76..78)` `geom_flags: u16 LE` (`0x0001` `COWRIE_CWSP_GEOM_FOLD_GLOBAL_KV`, `0x0002` `COWRIE_CWSP_GEOM_SWA_RING`, `0x0004` `COWRIE_CWSP_GEOM_HAS_TAINT_ROOT`; unknown bits rejected)
+  - `[78]` `kv_shared_layers: u8`, `[79]` `0`
+  - `[304..306)` `layout_ver = 2` (strictly required when `plane_a_len == 308`)
+  - `[306..308)` `swa_kv_cap_units: u16 LE` (`swa_kv_cap_tokens = units * 64`; rejects non-multiples of `64` or overflow)
+  - `[308..340)` `taint_root_32: [u8; 32]` (active `FrameTaintScope` live root digest; strictly all-zero when `HAS_TAINT_ROOT` is unset)
+  - `[340..372)` optional RFC 2104 `HMAC-SHA256(key, page0[0..340])` (`hmac_flag = 1`), `[372..16384)` strictly zero.
+  - C-ABI: `cowrie_statepage_save_v2` and `cowrie_statepage_meta_v2`.
+- **HMAC Error Precedence:** When `hmac_flag == 1` (or caller provides an HMAC key), RFC 2104 `HMAC-SHA256` verification executes on a stack-snapshotted copy BEFORE semantic header parsing (`ERR_AUTH_MAC_MISMATCH` precedes `ERR_INVALID_CONTRACT` / `ERR_MODEL_MISMATCH`).
+- **Fail-Closed C-ABI Pins:** `cowrie_statepage_open_strict` and `cowrie_statepage_verify_bytes` require non-empty `expected_model_sha`, `expected_doc_cid`, and `expected_runtime_id`, and reject `verify_hash == 0` with `ERR_INVALID_CONTRACT` (legacy unpinned `cowrie_statepage_open*` / `cowrie_statepage_save` wrappers have been removed). For scheduler prefix-match lookups that do not read KV tensor payload bytes, `cowrie_statepage_probe_header` performs an O(1) read-only verification of Page 0 + 94-byte EOF trailer + HMAC + pins via `pread`; full payload Merkle verification runs unconditionally on worker load (`cowrie_statepage_open_strict`).
+- Supports zero-copy `mmap` (`MappedStatePage`) with strict 16 KB payload alignment ready for pinned host / DMA transfers (`O_DIRECT` is not implemented inside `cowrie-core`).
 
-### 3.4 Plane C Profile B — Co-Located 16 KB IVF-INT8 Index (`CWIV`, `flags & 0x02`) & `LiveIvfStore`
-1. `centroids[K, D]` (`int8`, 16 KB-aligned)
-2. `cluster_toc[K]` (`(disk_off: u64, disk_len: u64, vec_count: u32, reserved: u32)`, 16 KB-aligned, bounds-checked against `file_len`)
-3. `K` **co-located 16 KB-aligned cluster blocks**: `[embs_c || meta_c || 0x00 pad -> 16 KB]` queried over `WorkerPool` with `AVX2`/`NEON` signed INT8 dot-product kernels and `0x04 | 0x80` trust filtering.
-4. **`LiveIvfStore` (`v1.2`):** Pairs an immutable `CWIV` base generation with a `.cwwal` SIMD delta tail (`WAL_KIND_IVF_VEC = 2`) and bounded-memory streaming compaction (`compact_to_cwiv()`). Compaction writes immutable `<base>.gen.<N>.cwiv` one cluster at a time, atomically publishes an 88-byte SHA-256-authenticated generation manifest `<base>.cwgen` (`"CWG1"`, `gen_id`, `applied_wal_seq_exclusive`, `base_gen_sha256`), and then atomically resets `.cwwal` to `CWAL v2` starting at monotonic `base_seq = applied_wal_seq_exclusive`. Recovery skips WAL entries with `seq < applied_wal_seq_exclusive`, guaranteeing exact multiplicity across crashes at any step.
+### 3.4 Lifetime III — Read-Only `CWRF` NVMe Adapter Packs (`cowrie_adapter_pack_verify_file`)
+Immutable read-only LoRA / adapter weight packs distributed as standard `CWRF` shards (`flags == 0`, `frame_count >= 1`, `tensor_count >= 1`):
+- Opened read-only with `O_NOFOLLOW`; verifies outer `CWRF` alignment, zero-padding, and parallel 4 MiB SHA-NI Merkle digests over every weight tensor.
+- Frame 0 is a canonical `COWR` manifest whose decoded map MUST carry `kind == "cowrie.adapter_pack.v1"` and `base_model_sha == expected_base_model_sha` (full-file SHA-256 of the host base model; mismatch fails closed with `ERR_MODEL_MISMATCH`).
+- Every `TAG_TENSOR_REF (0x0A)` inside Frame 0 is bounds-checked against `tensor_count` and tensor byte sizes via `verify_frame_with_tensor_hook_zero_alloc`.
+- C-ABI: `cowrie_adapter_pack_verify_file(path, expected_base_model_sha_64, out_merkle_root_34, out_tensor_count)`.
 
-### 3.5 Plane D Storage Layout — 16 KB Page-Targeted Scalar Zone-Map Shards (`CWZM`)
-Packs sorted canonical `COWR` frames into self-verifying `16,384`-byte leaf pages (`[count: u16, res: u16, slots[count] * 20B, frames...]`) and appends a `16 KB`-aligned Plane D Zone-Map directory of **64-byte cache-line entries**:
-- `(min_key: i64, max_key: i64, min_sec: i64, max_sec: i64, leaf_sha256: [u8; 32])` (`64 B` per 16 KB leaf page), enforcing monotonic primary-key fences (`z[p].min_key <= z[p].max_key` and `z[p].max_key <= z[p+1].min_key`).
-- Header commits to the RFC 6962 Merkle root over full 64-byte Zone-Map entries (`SHA-256(0x00 || zm_entry_64B)`, `hdr[48..82)`), authenticating both fence bounds and leaf digests.
-- Point and narrow-range queries prune non-overlapping pages in L1 cache and `pread` (`read_exact_at`) matching 16 KB pages, verifying each touched page's `leaf_sha256` via hardware SHA-NI and filtering `(auth & (0x04 | 0x80)) != 0` in `O(1)`.
-
-### 3.6 Crash-Safe Hash-Chained Framed WAL (`CWAL` / `.cwwal`, `v1.2`)
-Append-only `0600` mutation and audit log protected by `flock(LOCK_EX)`, beginning with a 32-byte `"CWAL"` genesis header (`ver=1` starting at `seq=0`, or `ver=2` carrying monotonic `base_seq: u64 LE` across compactions) followed by `"CWLR"` records:
-- `[0..4) "CWLR" || [4] kind (0=Frame, 1=Tombstone, 2=IvfVec) || [5..8) 0 || [8..16) seq: u64 LE || [16..20) len: u32 LE || [20..52) prev_sha256 || payload || record_sha256`
-- `open(..., recover_torn_tail = true)` truncates incomplete or zero-filled power-loss tail writes cleanly and rejects any mid-log tampering, unknown `kind > 2`, or sequence gap (`ERR_ROOT_MISMATCH` / `ERR_CORRUPT_TRAILER` / `ERR_INVALID_CONTRACT`).
+### 3.5 Crash-Safe Hash-Chained Framed WAL (`CWAL` / `.cwwal`)
+Append-only `0600` mutation and audit log protected by `flock(LOCK_EX)`, beginning with a 32-byte `"CWAL"` genesis header (`ver=1` starting at `seq=0`, or `ver=2` carrying monotonic `base_seq: u64 LE`) followed by `"CWLR"` records:
+- `[0..4) "CWLR" || [4] kind (0=Frame, 1=Tombstone) || [5..8) 0 || [8..16) seq: u64 LE || [16..20) len: u32 LE || [20..52) prev_sha256 || payload || record_sha256`
+- `open(..., recover_torn_tail = true)` truncates incomplete or zero-filled power-loss tail writes cleanly and rejects any mid-log tampering, unknown `kind`, or sequence gap (`ERR_ROOT_MISMATCH` / `ERR_CORRUPT_TRAILER` / `ERR_INVALID_CONTRACT`).
 - Live-frame replay (`live_frames`) is sequential: `Tombstone(cid)` revokes prior `Frame(cid)` records while preserving other frames, and a subsequent `Frame(cid)` at a higher `seq` restores `cid` to the live set.
 
 ---
@@ -131,11 +141,11 @@ Lenses are pure functions of `Plane A` (zero model calls); any `tier > 3` fails 
 - **`R1` (Structural Atlas):** Schema, authority, field types/lengths, array counts, typed tensor Coordinate Contracts (`<T:dtype[shape]@space>`), and `<T:f64[N]>` for dense float64 vectors (`len >= 16`).
 - **`R2` (Adaptive Attention Lens) & `R2-Compact`:** Hoists uniform object tables when `len >= 3` and key density `>= 0.70`, rendering explicit distinct markers for `null`, `<missing>` absent columns, `""` empty strings, and quoted literal `"null"`/`"<missing>"` strings; keeps integer ID arrays exact inline (eliding only float64 vectors as `<T:f64[N]@inline_elided>`); renders `TAG_TENSOR_REF (0x0A)` as `<T:dtype[shape]@space>`; wraps output in CID-bound fences with 3-state Mealy transducer escaping plus zero-width/Bidi/Tag/ANSI stripping and `<|`/`|>` neutralization. `project_r2_compact` (`cowrie_project_r2_compact` / `--tier r2-compact`) uses a compact single-line header `[@handle|AUTHORITY]` for clean `SYS_POLICY`/`VERIFIED_TOOL` frames and fails closed to the full Mealy fence for `UNTRUSTED_EXT`, `MODEL_SYNTH`, or `BIT_TAINTED` frames.
 - **`R3` (Lossless Extraction) & `extract_field`:** `tier = 3` (`project_r3`) returns 100% round-trip-lossless canonical typed JSON (preserving `Bytes`, `TensorRef`, `NaN`/`±Infinity`, whole floats, and literal `$` map keys via `$map`). `extract_field(frame, path)` (`cowrie_extract_field` / `cowrie get`) resolves exact typed values by RFC 6901 JSON Pointer (`/rows/2/id`) or dot-bracket selector (`rows[2].id`), failing closed with `ERR_INVALID_CONTRACT` on absent keys or out-of-bounds indices.
-- **Pre-Append MCP Virtualization (`mcp-proxy --virtualize` / `--virtualize-bytes <N>`):** Seals oversized MCP responses (`>= 16,384 B` default) into `.cwwal`, replaces `result.content` with a bounded `VIRTUALIZED_TOOL_OUTPUT` structural/text atlas (`project_virtual_atlas`, Mealy-fenced when untrusted), injects read-only `cowrie_get(handle, pointer, grep, lines, offset, max_chars)` (`query_frame_slice`) served locally in `<1 ms`, and preserves `BIT_TAINTED (0x80)` across every slice read.
+- **Opt-In `B2-b` Virtualization (Default `0` / OFF; Opt-In `>= 64 KB` Large-Log & Spill Arena Mode):** `virtualize_bytes` defaults to `0` (disabled) across `CowrieToolGuard`, `CowrieMcpMediator`, and Cloudflare Workers (`wrangler.toml`), keeping sticky `0x80` taint metadata unconditionally active on all payloads. When explicitly enabled (`>= 65,536 B` / `64 KB` for large logs or Minsky Spill Arena, or explicit `--virtualize` / `--virtualize-bytes <N>`), oversized MCP responses are sealed into `.cwwal`, replaced with a bounded `VIRTUALIZED_TOOL_OUTPUT` atlas (`project_virtual_atlas`, Mealy-fenced when untrusted), and queried locally via read-only `cowrie_get(handle, pointer, grep, lines, offset, max_chars)` (`query_frame_slice`) while preserving `BIT_TAINTED (0x80)` across every slice read.
 
 ---
 
-## 5. Plane D — Authority Bitfield, Causal Taint, `COWRIE_CAP_V2`, `EvidenceBundle` & MCP Proxy
+## 5. Plane D — Authority Bitfield, Two-Level Quarantine, `COWRIE_CAP_V2`, `cowrie-lease` & `EvidenceBundle`
 
 | Bit / Value | Symbol | Meaning |
 |---|---|---|
@@ -145,8 +155,15 @@ Lenses are pure functions of `Plane A` (zero model calls); any `tier > 3` fails 
 | `0x08` | `MODEL_SYNTH` | Model-synthesized summary or derived claim |
 | `0x80` | `BIT_TAINTED` | Sticky transitive taint flag: set automatically on any frame derived from any parent having `(auth & (0x04 | 0x80)) != 0` |
 
+- **Lifetime II — Two-Level Physical Quarantine (`FrameTaintScope`):**
+  - LIFO stack of call-frame taint sets (`depth >= 1`) backed by a monotonic `history_cids` audit log (which never shrinks across frame pops).
+  - `cowrie_frame_taint_pop(handle, cap_empty, regs_clean, world_clean, budget_isolated, handle_opaque, out_verdict)`:
+    - If `cap_empty && regs_clean && world_clean`: drops the popped child frame's live taint from the active stack and returns **`COWRIE_QUARANTINE_LEVEL2_NON_INTERFERENCE (2)`** when `budget_isolated && handle_opaque` also hold, else **`COWRIE_QUARANTINE_LEVEL1_ATTENTION (1)`**.
+    - Otherwise (or on explicit `cowrie_frame_taint_commit`): unions the child frame's live taint into the parent frame and returns **`COWRIE_QUARANTINE_PROPAGATED (0)`**.
+  - `cowrie_frame_taint_live_root` computes the active `COWRIE_TAINT_SET_V1` digest (`0x53 0x20 || SHA-256(...)`) over the union of live frames, binding directly into `CWSP v2` `taint_root_32` and `COWRIE_CAP_V2` `session_taint_root`.
+  - C-ABI: `cowrie_frame_taint_{new,free,push,record_cid,pop,commit,is_tainted,live_root,history_len}`.
 - **Fail-Closed Privileged Gates:** `shell_exec`, `cred_read`, `net_exfil`, and `fs_write` fail closed (`ERR_TAINTED_EXECUTION_BLOCKED`) on tainted, unknown, empty, or colliding argument IDs. Secret-path access (`~/.ssh`, `/etc/shadow`, cloud credentials, `.env`, `.git/hooks`, etc.) is refused fail-closed even on untainted sessions unless explicitly allowlisted, after RFC 8089 `file://localhost/` decoding, interior quote/backslash normalization, and deepest-existing-ancestor symlink resolution.
-- **Single-Use Scoped Capability Tokens (`COWRIE_CAP_V2`, `v1.3`):** Pure-Rust RFC 8032 `Ed25519` (strict `S < L`, canonical `y < p`, and small-order Curve25519 torsion rejection on both `pubkey` and `R`) over the length-prefixed preimage:
+- **Single-Use Scoped Capability Tokens (`COWRIE_CAP_V2`):** Pure-Rust RFC 8032 `Ed25519` (strict `S < L`, canonical `y < p`, and small-order Curve25519 torsion rejection on both `pubkey` and `R`) over the length-prefixed preimage:
   ```
   "COWRIE_CAP_V2\0"
     || target_cid[34]
@@ -160,25 +177,24 @@ Lenses are pure functions of `Plane A` (zero model calls); any `tier > 3` fails 
     || session_id_len_u32_le[4]    || session_id_utf8
   ```
   Fields `tool_name`, `destination`, and `session_id` MUST be non-empty and `<= 1024` bytes (`MAX_CAP_FIELD_LEN`); `expiry > issued_at`; `expiry - issued_at <= max_ttl_secs` (`DEFAULT_MAX_CAP_TTL_SECS = 300`); `issued_at <= now + MAX_CLOCK_SKEW_SECS` (`30s`); and `now <= expiry`.
-- **Session Taint Snapshot Root (`COWRIE_TAINT_SET_V1`, `v1.3`):** To prevent signature explosion on multi-read tainted sessions without weakening taint binding, a single `COWRIE_CAP_V2` token MAY bind to the exact deduplicated set of active tainted CIDs via `target_cid = 0x53 0x20 || SHA-256("COWRIE_TAINT_SET_V1\0" || sorted_unique_cids)` (distinct `0x53 0x20` prefix prevents cross-type collision with `0x12 0x20` frame CIDs; JSON tokens may supply `"session_taint_root": "<64-hex>"` or the 68-hex `target_cid`). Per-CID `0x12 0x20` tokens covering all deduplicated tainted CIDs remain accepted for backward compatibility.
-- **Mandatory V1 Downgrade Rejection (`v1_downgrade_rejected`):** Legacy `COWRIE_DECLASSIFY_V1\0` tokens lack tool/args/destination/session/nonce binding and MUST be rejected fail-closed (`ERR_AUTH_MAC_MISMATCH`) by all v1.3 enforcement gates (`mcp-proxy`, `CowrieToolGuard`, `EvidenceBundle`). Legacy `cowrie_declassify_*` symbols are retained strictly for ABI compatibility and regression testing.
-- **Durable Single-Use Nonce Ledger (`CWNL0002`, `v1.3`):** Replay protection across restarts uses an `O_NOFOLLOW`, `0600`, `fsync`'d binary journal starting with 8-byte magic `"CWNL0002"` followed by fixed 24-byte records `nonce[16] || expiry_u64_le[8]` (legacy 16-byte `CWNL0001` logs are rejected fail-closed). Entries satisfying `expiry + MAX_CLOCK_SKEW_SECS < now` are pruned on load and periodically on `consume`, with crash-safe atomic `O_CREAT|O_EXCL 0600` temp-file + `sync_all` + `rename` compaction.
-- **Stateless Challenge-Response Verifier (`StatelessChallengeVerifier`, `COWRIE_CHAL_V2\0`):** For zero-disk or serverless deployments (e.g. edge workers), the verifier mints an ephemeral single-use challenge nonce `nonce = HMAC-SHA256(secret, "COWRIE_CHAL_V2\0" || epoch_u64_le || issued_at_u64_le || expiry_u64_le || tool_name || args_hash || destination || session_id)[..16]`, stores one active slot, and unconditionally burns the slot and increments `epoch` on `verify_and_consume`, eliminating replay without a persistent nonce file.
-- **Offline `EvidenceBundle` & `TrustBundle` Verification (`v1.3`):** Portable `CWRF` shards (`tensor_count == 0`, `flags == 0`, every frame strictly `AUTH_SYS_POLICY | EPI_OBSERVED`) containing ordered frames `[manifest ("cowrie.evidence_bundle.v1"), trust_bundle ("cowrie.trust_bundle.v1"), cwwal_segments... ("cowrie.cwwal_segment.v1"), approvals... ("cowrie.approval.v1"), evidence_seal ("cowrie.evidence_seal.v1")]`, verified 100% offline against a pinned 32-byte `tenant_root_pubkey`:
+- **Session Taint Snapshot Root (`COWRIE_TAINT_SET_V1`):** A single `COWRIE_CAP_V2` token MAY bind to the exact deduplicated set of active tainted CIDs via `target_cid = 0x53 0x20 || SHA-256("COWRIE_TAINT_SET_V1\0" || sorted_unique_cids)` (distinct `0x53 0x20` prefix prevents cross-type collision with `0x12 0x20` frame CIDs; JSON tokens may supply `"session_taint_root": "<64-hex>"` or the 68-hex `target_cid`). Per-CID `0x12 0x20` tokens covering all deduplicated tainted CIDs remain accepted.
+- **Mandatory V1 Downgrade Rejection:** Legacy `COWRIE_DECLASSIFY_V1\0` tokens lack tool/args/destination/session/nonce binding and MUST be rejected fail-closed (`ERR_AUTH_MAC_MISMATCH`) by all enforcement gates (`mcp-proxy`, `CowrieToolGuard`, `CowrieMcpMediator`, `EvidenceBundle`). Legacy `cowrie_declassify_{sign,verify}` C-ABI stubs and `StatelessChallengeVerifier` (`COWRIE_CHAL_V2`) have been removed.
+- **Durable Single-Use Nonce Ledger (`CWNL0002`, C-ABI Exported):** Replay protection across restarts uses an `O_NOFOLLOW`, `0600`, `fsync`'d binary journal starting with 8-byte magic `"CWNL0002"` followed by fixed 24-byte records `nonce[16] || expiry_u64_le[8]` (legacy 16-byte `CWNL0001` logs are rejected fail-closed). Entries satisfying `expiry + MAX_CLOCK_SKEW_SECS < now` are pruned on load and periodically on `consume`, with crash-safe atomic `O_CREAT|O_EXCL 0600` temp-file + `sync_all` + `rename` compaction. Exported directly across C-ABI via `cowrie_nonce_ledger_{open,consume,close}` (and persisted in Durable Objects on Cloudflare Workers).
+- **Offline `EvidenceBundle` & `TrustBundle` Verification:** Portable `CWRF` shards (`tensor_count == 0`, `flags == 0`, every frame strictly `AUTH_SYS_POLICY | EPI_OBSERVED`) containing ordered frames `[manifest ("cowrie.evidence_bundle.v1"), trust_bundle ("cowrie.trust_bundle.v1"), cwwal_segments... ("cowrie.cwwal_segment.v1"), approvals... ("cowrie.approval.v1"), evidence_seal ("cowrie.evidence_seal.v1")]`, verified 100% offline against a pinned 32-byte `tenant_root_pubkey`:
   1. Outer `CWRF` 16 KB alignment, zero-padding, canonical frames, and RFC 6962 Merkle root.
   2. Root-signed `TrustBundle`: `Ed25519` over `"COWRIE_TRUST_BUNDLE_V1\0" || SHA-256(encode_frame(trust_bundle_without_root_sig, SYS_POLICY, OBSERVED))`.
   3. Ordered `EvidenceSeal`: `content_digest = SHA-256("COWRIE_EVIDENCE_BUNDLE_V1\0" || frame_cid[0] || ... || frame_cid[N-2])`, signed via `Ed25519` over `"COWRIE_EVIDENCE_SEAL_V1\0" || content_digest || SHA-256(encode_frame(seal_without_sig, SYS_POLICY, OBSERVED))`.
-  4. Full byte-for-byte `.cwwal` hash-chain replay (`CWAL` v1/v2 + `CWLR`) and optional `anchor_min_next_seq` / `anchor_head_hash` rollback protection.
-  5. Per-approval (`allow`/`break_glass`) key-lifecycle check (`valid_from <= ts`, `valid_until == 0 || ts <= valid_until`, `revoked_at == 0 || ts < revoked_at`, and fail-closed rejection when `state == "revoked" && revoked_at == 0`), `canonical_args_hash(args) == token.args_hash`, intra-bundle `(nonce, destination, session_id)` uniqueness, and `COWRIE_CAP_V2\0` signature verification at historical `issued_at`.
-- **Tiered Autonomy Leases (`COWRIE_LEASE_V1`, `v1.3`):** Local bounded-autonomy tokens signed via RFC 8032 `Ed25519` over length-prefixed `"COWRIE_LEASE_V1\0"` (plus mandatory dual-key `"COWRIE_LEASE_V1_HIGH_RISK\0"` co-signature for `T2` with `TTL <= 300 s`): **T0** observe (free), **T1** reversible host-pinned workspace writes (content-addressed pre/post-image snapshots with `cowrie lease rollback`), **T2** irreversible/external actions (shell, network, credentials, deletes, executable/config surfaces, publish/payment; default deny). Supports mutually exclusive `single_use` (`max_actions == 1`) or `long_lease` modes, durable atomic budgets (`max_actions`, `max_bytes_written`, `max_external_calls`, `max_spend_units`), compact `COWRIE_LEASE_DIGEST_V1` checkpoint digests with canonical `digest_cid`, local revocation list, and `CWNL0002` nonce burn on activation. Reference implementation and tests: `crates/cowrie-core/src/lease.rs` and `tests/test_autonomy_leases.py`.
-- **Transparent Stdio MCP Proxy (`cowrie mcp-proxy`, `v1.3`):** Wraps unmodified stdio JSON-RPC MCP servers with bounded line framing (default 16 MiB, draining oversize lines cleanly without OOM), logs tool responses into `.cwwal`, seals external fetch/search/browser/email results and unknown tools fail-closed as `0x04 UNTRUSTED_EXT` (ignoring server-supplied `annotations.readOnlyHint` hints and the deprecated `--trust-server-annotations` CLI flag), strips `_cowrie_*` control keys from both `params` and `params.arguments`, blocks secret paths and tainted privileged `tools/call` messages (`-32025 ERR_TAINTED_EXECUTION_BLOCKED`) unless authorized by a valid single-use `COWRIE_CAP_V2` token (per-CID or `session_taint_root`) or active `COWRIE_LEASE_V1` lease.
+  4. Full byte-for-byte `.cwwal` hash-chain replay (`CWAL` v1/v2 + `CWLR`) and optional `anchor_min_next_seq` / `anchor_head_hash` rollback protection (rejecting unchained 0-record segments with `base_seq > 0`).
+  5. Per-approval (`allow`/`break_glass`) key-lifecycle check (`valid_from <= ts`, `valid_until == 0 || ts <= valid_until`, `revoked_at == 0 || ts < revoked_at`, fail-closed rejection when `state == "revoked" && revoked_at == 0`), `canonical_args_hash(args) == token.args_hash`, intra-bundle `(nonce, destination, session_id)` uniqueness, and `COWRIE_CAP_V2\0` signature verification at historical `issued_at`.
+- **Tiered Autonomy Leases (`COWRIE_LEASE_V1`, `crates/cowrie-lease`):** Local bounded-autonomy tokens implemented in the split zero-dependency `cowrie-lease` crate (`libcowrie_lease` + `crates/cowrie-lease/include/cowrie_lease.h`) and signed via RFC 8032 `Ed25519` over length-prefixed `"COWRIE_LEASE_V1\0"` (plus a mandatory `"COWRIE_LEASE_V1_HIGH_RISK\0"` signature for `T2` with `TTL <= 300 s`, verified against a separate dual-key `high_risk_pubkey` when configured or mandated by `require_separate_high_risk_key`): **T0** observe (free), **T1** reversible host-pinned workspace writes (content-addressed pre/post-image snapshots with `cowrie lease rollback`), **T2** irreversible/external actions (shell, network, credentials, deletes, executable/config surfaces, publish/payment; default deny). Supports mutually exclusive `single_use` (`max_actions == 1`) or `long_lease` modes, durable atomic budgets (`max_actions`, `max_bytes_written`, `max_external_calls`, `max_spend_units`), compact `COWRIE_LEASE_DIGEST_V1` checkpoint digests with canonical `digest_cid`, local revocation list, and `CWNL0002` nonce burn on activation. Reference implementation and tests: `crates/cowrie-lease/src/lib.rs` and `tests/test_autonomy_leases.py`.
+- **Transparent Stdio & Edge MCP Mediation (`cowrie mcp-proxy`, Cloudflare Workers DO):** Wraps unmodified MCP servers with bounded line framing (default 16 MiB, draining oversize lines cleanly without OOM), logs tool responses into `.cwwal`, seals external fetch/search/browser/email results and unknown tools fail-closed as `0x04 UNTRUSTED_EXT` (ignoring server-supplied `annotations.readOnlyHint` hints), rejects hybrid `method`+`result`/`error` frames fail-closed, strips `_cowrie_*` control keys from both `params` and `params.arguments`, blocks secret paths and tainted privileged `tools/call` messages (`-32025 ERR_TAINTED_EXECUTION_BLOCKED`) unless authorized by a valid single-use `COWRIE_CAP_V2` token (per-CID or `session_taint_root`) or active `COWRIE_LEASE_V1` lease. On Cloudflare Workers, `/mcp` strictly requires a Durable Object binding (`COWRIE_MCP_SESSION` / `COWRIE_SESSION`) and fails closed with HTTP `503` when absent.
 
 ---
 
 ## 6. Deterministic Status ABI (`ERR_*` Codes `0..=33`)
 
-`0 = OK`, `1..=29` unchanged from v1.0, plus v1.1–v1.3 security extensions:
+`0 = OK`, `1..=29` unchanged from v1.0, plus security extensions:
 - `30 = ERR_SSM_DTYPE_MISMATCH`
 - `31 = ERR_RUNTIME_MISMATCH`
-- `32 = ERR_AUTH_MAC_MISMATCH` (covers `CWSP` `HMAC-SHA256`, `COWRIE_CAP_V2` signature/expiry/replay/V1-downgrade rejection, `StatelessChallengeVerifier`, and `EvidenceBundle`/`TrustBundle` signature and key-revocation failures)
+- `32 = ERR_AUTH_MAC_MISMATCH` (covers `CWSP` `HMAC-SHA256`, `COWRIE_CAP_V2` signature/expiry/replay/V1-downgrade rejection, and `EvidenceBundle`/`TrustBundle` signature and key-revocation failures)
 - `33 = ERR_INTERNAL` (FFI panic-guard trap; never unwinds across `extern "C"`)

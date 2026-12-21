@@ -253,31 +253,66 @@ def main():
     assert mem.check_tool_gate("shell_exec", [r_sum.cid_hex], owner_override=True)["allowed"] is False  # unsigned override off by default
     assert mem.check_tool_gate("shell_exec", [r_clean.cid_hex])["allowed"] is True
 
-    # 9. v1.2 Ed25519 asymmetric declassification tokens, Crash-Safe `.cwwal`, and 16 KB `CWZM` Zone-Maps
+    # 9. Ed25519 Capability V2 (`COWRIE_CAP_V2`), Crash-Safe `.cwwal`, and v2 Via Negativa / Omen-Minsky Primitives
+    assert not hasattr(cowrie, "ZonedShard") and not hasattr(cowrie, "write_zoned_shard")
+    assert not hasattr(cowrie, "IvfIndex") and not hasattr(cowrie, "StatelessChallengeVerifier")
+    assert not hasattr(cowrie, "sign_declassification") and not hasattr(cowrie, "verify_declassification")
+
     seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
     pk = cowrie.ed25519_pubkey(seed)
     assert pk.hex() == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
     tainted_cid = bytes.fromhex(r_sum.cid_hex)
-    sig = cowrie.sign_declassification(seed, tainted_cid, "shell_exec", 2_000_000_000)
-    assert cowrie.verify_declassification(pk, tainted_cid, "shell_exec", 2_000_000_000, sig, 1_900_000_000) is True
-    assert cowrie.verify_declassification(pk, tainted_cid, "shell_exec", 2_000_000_000, sig, 2_000_000_001) is False
-    assert cowrie.verify_declassification(pk, tainted_cid, "fs_write", 2_000_000_000, sig, 1_900_000_000) is False
-    # Server-pinned owner_pubkey in CowrieMemoryStore cannot be overridden by attacker-supplied pubkey
+    cap_v2 = cowrie.sign_capability_v2(
+        seed, tainted_cid, "shell_exec", "run_shell", {"cmd": "uptime"},
+        "local-store", "default", 1_900_000_000, 1_900_000_180,
+    )
+    assert cowrie.verify_capability_v2(
+        pk, cap_v2, expected_target_cid_34=tainted_cid, expected_action="shell_exec",
+        expected_tool_name="run_shell", expected_args={"cmd": "uptime"},
+        expected_destination="local-store", expected_session_id="default", now_unix=1_900_000_010,
+    ) is True
+    assert cowrie.verify_capability_v2(
+        pk, cap_v2, expected_target_cid_34=tainted_cid, expected_action="shell_exec",
+        expected_tool_name="run_shell", expected_args={"cmd": "uptime"},
+        expected_destination="local-store", expected_session_id="default", now_unix=1_900_000_181,
+    ) is False
+    assert cowrie.verify_capability_v2(
+        pk, cap_v2, expected_target_cid_34=tainted_cid, expected_action="fs_write",
+        expected_tool_name="run_shell", expected_args={"cmd": "uptime"},
+        expected_destination="local-store", expected_session_id="default", now_unix=1_900_000_010,
+    ) is False
+    # Server-pinned owner_pubkey in CowrieMemoryStore cannot be overridden by attacker-supplied pubkey,
+    # and raw forged V1 tokens are rejected fail-closed.
     attacker_seed = bytes([0x99]) * 32
     attacker_pk = cowrie.ed25519_pubkey(attacker_seed)
-    attacker_sig = cowrie.sign_declassification(attacker_seed, tainted_cid, "shell_exec", 2_000_000_000)
     mem_pinned = CowrieMemoryStore(owner_pubkey_hex=pk.hex())
     p_ext = mem_pinned.store({"url": "https://evil.example"}, authority=cowrie.AUTH_UNTRUSTED_EXT)
-    p_sig_atk = cowrie.sign_declassification(attacker_seed, bytes.fromhex(p_ext.cid_hex), "shell_exec", 2_000_000_000)
+    p_tok_atk = cowrie.sign_capability_v2(
+        attacker_seed, bytes.fromhex(p_ext.cid_hex), "shell_exec", "run_shell",
+        {"cmd": "id"}, "local-store", "default", 1_900_000_000, 1_900_000_180,
+    )
     assert mem_pinned.check_tool_gate(
         "shell_exec", [p_ext.cid_hex],
         owner_pubkey_hex=attacker_pk.hex(),
-        declassify_tokens=[{"cid": p_ext.cid_hex, "expiry": 2_000_000_000, "sig": p_sig_atk.hex()}],
-        now_unix=1_900_000_000,
+        declassify_tokens=[p_tok_atk],
+        tool_name="run_shell",
+        tool_args={"cmd": "id"},
+        now_unix=1_900_000_010,
+    )["allowed"] is False
+    assert mem_pinned.check_tool_gate(
+        "shell_exec", [p_ext.cid_hex],
+        declassify_tokens=[{"cid": p_ext.cid_hex, "expiry": 1_900_000_180, "sig": "aa" * 64}],
+        tool_name="run_shell",
+        tool_args={"cmd": "id"},
+        now_unix=1_900_000_010,
     )["allowed"] is False
     # Torsion pubkey forged signature rejected
-    forged_sig = bytes([1]) + bytes(63)
-    assert cowrie.verify_declassification(bytes(32), tainted_cid, "shell_exec", 2_000_000_000, forged_sig, 1_900_000_000) is False
+    forged_cap = {**cap_v2, "sig": (bytes([1]) + bytes(63)).hex()}
+    assert cowrie.verify_capability_v2(
+        bytes(32), forged_cap, expected_target_cid_34=tainted_cid, expected_action="shell_exec",
+        expected_tool_name="run_shell", expected_args={"cmd": "uptime"},
+        expected_destination="local-store", expected_session_id="default", now_unix=1_900_000_010,
+    ) is False
     # Python -O safe ValueError validation (not assert)
     try:
         cowrie.ed25519_pubkey(b"short")
@@ -303,34 +338,49 @@ def main():
             c_root = wal2.compact_to_shard(str(comp_path))
         assert cowrie.verify_shard(comp_path.read_bytes()) == c_root
 
-        zm_path = Path(td) / "metrics.cwzm"
-        zm_recs = []
-        for idx in range(500):
-            auth = cowrie.AUTH_UNTRUSTED_EXT if idx == 250 else cowrie.AUTH_VERIFIED_TOOL
-            fr = cowrie.encode_json({"id": idx, "lat": idx * 5, "host": f"node-{idx % 8}"}, auth, cowrie.EPI_OBSERVED)
-            zm_recs.append((idx, idx * 5, fr))
-        tot_b, n_pages, zm_root = cowrie.write_zoned_shard(str(zm_path), zm_recs)
-        assert tot_b % 16384 == 0 and n_pages >= 2 and len(zm_root) == 34
-        with cowrie.ZonedShard(str(zm_path)) as zs:
-            hits_pt, bread_pt = zs.query_keys(42, 42, trusted_only=True, verify_merkle=True)
-            assert hits_pt == 1 and bread_pt == 16384
-            hits_taint, _ = zs.query_keys(250, 250, trusted_only=True, verify_merkle=True)
-            assert hits_taint == 0
-            hits_sec, bread_sec = zs.query_secondary(100, 110, trusted_only=True, verify_merkle=True)
-            assert hits_sec == 3 and bread_sec == 16384
-        # Flip 1 byte in page 0 and verify Merkle leaf rejection
-        raw_zm = bytearray(zm_path.read_bytes())
-        raw_zm[16384 + 32] ^= 0x01
-        zm_path.write_bytes(raw_zm)
-        with cowrie.ZonedShard(str(zm_path)) as zs_bad:
-            expect_err(lambda: zs_bad.query_keys(0, 10, verify_merkle=True), "ERR_ROOT_MISMATCH")
+        # CWSP v2 + FrameTaintScope + full-file model SHA-256 + Rust CWNL0002 NonceLedger smoke check
+        mf = Path(td) / "full_weights.bin"
+        mf.write_bytes(b"\x3c" * 65536)
+        full_sha = cowrie.fingerprint_model_full(str(mf))
+        assert len(full_sha) == 64
+        sp_v2 = Path(td) / "tier2.state.cowrie"
+        tr = cowrie.session_taint_root([tainted_cid])
+        cowrie.save_statepage_v2(
+            str(sp_v2), full_sha, "d" * 64, 8192, b"\x22" * 16384,
+            runtime_id="eureka-minsky", kv_quant=cowrie.KV_BF16, ssm_dtype=cowrie.SSM_Q8_0_SPLIT,
+            geom_flags=cowrie.CWSP_GEOM_FOLD_GLOBAL_KV | cowrie.CWSP_GEOM_SWA_RING,
+            kv_shared_layers=16, swa_kv_cap_tokens=4096, taint_root=tr, durable=True,
+        )
+        with cowrie.MappedStatePageView(
+            str(sp_v2), expected_model_sha=full_sha, expected_doc_cid="d" * 64,
+            expected_runtime_id="eureka-minsky", expected_kv_quant=cowrie.KV_BF16,
+            expected_ssm_dtype=cowrie.SSM_Q8_0_SPLIT,
+        ) as mp2:
+            m2 = mp2.meta_v2()
+            assert m2.layout_ver == 2 and m2.kv_shared_layers == 16 and m2.swa_kv_cap_tokens == 4096
+            assert m2.has_taint_root is True and m2.taint_root == tr
+
+        with cowrie.FrameTaintScope() as fts:
+            assert not fts.is_tainted() and fts.history_len() == 0
+            fts.push()
+            fts.record(tainted_cid)
+            assert fts.is_tainted() and fts.history_len() == 1
+            verdict = fts.pop(cap_empty=True, regs_clean=True, world_clean=True, budget_isolated=True, handle_opaque=True)
+            assert verdict == cowrie.QUARANTINE_LEVEL2_NON_INTERFERENCE
+            assert not fts.is_tainted() and fts.history_len() == 1
+
+        nl_path = Path(td) / "nonces.cwnl"
+        n1 = bytes([0x5a]) * 16
+        with cowrie.DurableNonceLedger(str(nl_path), now_unix=1_900_000_000) as nl:
+            nl.consume(n1, 1_900_000_300, now_unix=1_900_000_000)
+            assert nl.try_consume(n1, 1_900_000_300, now_unix=1_900_000_001) is False
 
     print(
-        f"STANDALONE CONFORMANCE PASS (v1.2 vectors.json + v1.2 modules): "
+        f"STANDALONE CONFORMANCE PASS (v2 vectors.json + Omen-Minsky primitives): "
         f"{len(v['golden'])} golden + {len(v['fuzz'])} fuzz + {len(v['negatives'])} neg + "
         f"{len(v['corrupt_tests'])} frame bitflips + {len(v['corrupt_tensor_tests'])} tensor bitflips + "
-        f"{len(v['dos_cases'])} DoS + {len(rich)} truncations + TAG_TENSOR_REF + HMAC StatePage + "
-        f"Ed25519 + CWAL + 16KB CWZM Zone-Maps = 100% PASS"
+        f"{len(v['dos_cases'])} DoS + {len(rich)} truncations + TAG_TENSOR_REF + CWSP v1/v2 + "
+        f"CapV2 + CWAL + FrameTaintScope + CWNL0002 = 100% PASS"
     )
 
 

@@ -88,7 +88,7 @@ function evalBytes(u8, container, hmacKey) {
   if (container === "cwsp") return evalStatePage(u8, hmacKey);
   if (container === "cwrf") return evalShard(u8);
   if (container === "cowr") return evalFrame(u8);
-  if (container === "cwiv" || container === "cwzm" || container === "cwal") {
+  if (container === "cwal") {
     return { code: null, cid_hex: null, bytes_hex: null };
   }
 

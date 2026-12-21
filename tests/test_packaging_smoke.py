@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Packaging & Clean-Venv Install Smoke Test for `cowrie-ai` v1.3.1.
+"""Packaging & Clean-Venv Install Smoke Test for `cowrie-ai` v2.0.0.
 
 Verifies:
   1. Built `sdist` (.tar.gz) and platform `.whl` exist in `WHEEL_DIR` (default `/tmp/cowrie-dist`)
@@ -11,8 +11,8 @@ Verifies:
   4. Fresh isolated venv in `/tmp` installs ONLY from the `.whl` (with `COWRIE_LIB`/`COWRIE_BIN`/
      `CARGO_TARGET_DIR` unset so bundled binaries inside `site-packages` MUST be used):
      - `cowrie --help`, `cowrie lease --help`, `cowrie lease issue --help`, `cowrie verify-bundle --help`,
-       `cowrie mcp-proxy --help`, and `cowrie --version` (`cowrie 1.3.1`)
-     - `python -c "import cowrie; print(cowrie.__version__)"` (`1.3.1`)
+       `cowrie mcp-proxy --help`, and `cowrie --version` (`cowrie 2.0.0`)
+     - `python -c "import cowrie; print(cowrie.__version__)"` (`2.0.0`)
      - `vllm.general_plugins` entry point visible via `importlib.metadata`
      - End-to-end `COWR` encode/verify/decode roundtrip + `S3` taint + Capability V2 + Profile E/C.
 """
@@ -32,7 +32,7 @@ import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WHEEL_DIR = Path(os.environ.get("WHEEL_DIR", "/tmp/cowrie-dist"))
-EXPECTED_VERSION = "1.3.1"
+EXPECTED_VERSION = "2.0.0"
 
 
 def _sha256_file(p: Path) -> str:
@@ -64,6 +64,7 @@ def main() -> int:
             "cowrie/_cli.py",
             "cowrie/profiles.py",
             "cowrie/libcowrie_core.so",
+            "cowrie/libcowrie_lease.so",
             "cowrie/_bin/cowrie",
             "cowrie_vllm_adapters/_plugin.py",
             "cowrie_vllm_adapters/cowrie_kv_connector.py",
@@ -92,6 +93,7 @@ def main() -> int:
             "LICENSE",
             "docs/SECURITY.md",
             "crates/cowrie-core/src/lib.rs",
+            "crates/cowrie-lease/src/lib.rs",
             "crates/cowrie-cli/src/main.rs",
             "python/cowrie/__init__.py",
             "python/cowrie/profiles.py",

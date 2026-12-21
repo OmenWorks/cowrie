@@ -9,7 +9,6 @@ Available connectors:
   - `cowrie.integrations.pydantic_ai`   : PydanticAI `@guard.tool` decorator & `cowrie_get` registrar
   - `cowrie.integrations.openai_agents` : OpenAI Agents SDK `FunctionTool` wrapper & `RunHooks`
   - `cowrie.integrations.diffusers`     : Hugging Face Diffusers `CWSP` canonical prompt-embedding cache
-  - `cowrie.integrations.lancedb`       : LanceDB -> Cowrie sealed `CWRF`/MCP frame cookbook helper
 """
 
 from cowrie.integrations.guard import (

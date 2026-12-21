@@ -23,8 +23,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 def test_zero_external_rust_crates() -> None:
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     names = {pkg["name"] for pkg in lock.get("package", [])}
-    assert names == {"cowrie-core", "cowrie-cli"}, (
-        f"Root Cargo.lock must remain zero-dependency ({{cowrie-core, cowrie-cli}}), got: {sorted(names)}"
+    assert names == {"cowrie-core", "cowrie-lease", "cowrie-cli"}, (
+        f"Root Cargo.lock must remain zero-dependency ({{cowrie-core, cowrie-lease, cowrie-cli}}), got: {sorted(names)}"
     )
 
 
@@ -42,36 +42,33 @@ def test_version_parity() -> None:
 
 
 def test_wire_magics_and_security_domains() -> None:
-    src_dir = ROOT / "crates/cowrie-core/src"
+    crates_dir = ROOT / "crates"
     expected = {
-        "canonical.rs": ['b"COWR"'],
-        "shard.rs": ['b"CWRF"', 'b"CWSP"', "16384"],
-        "wal.rs": ['b"CWAL"', 'b"CWLR"'],
-        "zonemap.rs": ['b"CWZM"'],
-        "ivf.rs": ['b"CWIV"'],
-        "ed25519.rs": [
+        "cowrie-core/src/canonical.rs": ['b"COWR"'],
+        "cowrie-core/src/shard.rs": ['b"CWRF"', 'b"CWSP"', "16384"],
+        "cowrie-core/src/wal.rs": ['b"CWAL"', 'b"CWLR"'],
+        "cowrie-core/src/ed25519.rs": [
             'b"COWRIE_CAP_V2\\0"',
-            'b"COWRIE_CHAL_V2\\0"',
             'b"COWRIE_TAINT_SET_V1\\0"',
             'b"CWNL0002"',
             "DEFAULT_MAX_CAP_TTL_SECS: u64 = 300",
         ],
-        "evidence.rs": [
+        "cowrie-core/src/evidence.rs": [
             'b"COWRIE_TRUST_BUNDLE_V1\\0"',
             'b"COWRIE_EVIDENCE_BUNDLE_V1\\0"',
             'b"COWRIE_EVIDENCE_SEAL_V1\\0"',
         ],
-        "lease.rs": [
+        "cowrie-lease/src/lib.rs": [
             '"COWRIE_LEASE_V1"',
             'b"COWRIE_LEASE_V1\\0"',
             'b"COWRIE_LEASE_V1_HIGH_RISK\\0"',
             'b"COWRIE_LEASE_REVOKE_V1\\0"',
         ],
     }
-    for fname, tokens in expected.items():
-        txt = (src_dir / fname).read_text(encoding="utf-8")
+    for rel_path, tokens in expected.items():
+        txt = (crates_dir / rel_path).read_text(encoding="utf-8")
         for tok in tokens:
-            assert tok in txt, f"Missing wire/domain constant {tok!r} in crates/cowrie-core/src/{fname}"
+            assert tok in txt, f"Missing wire/domain constant {tok!r} in crates/{rel_path}"
 
 
 def test_public_docs_links_and_hygiene() -> None:

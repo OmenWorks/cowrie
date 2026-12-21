@@ -400,7 +400,7 @@
     ],
     "llama31_8b_4k_gqa_bf16": {
       "profile": "llama31_8b_4k_gqa_bf16",
-      "filesystem": "btrfs (/home/omen/.cache)",
+      "filesystem": "btrfs (~/.cache)",
       "payload_bytes": 150994944,
       "ctx_tokens": 4096,
       "single_save_ms": 166.25,

@@ -1,7 +1,7 @@
 """Shared zero-dependency Cowrie tool virtualization, R2-Compact lens, and causal taint guard.
 
-Backs the LangGraph, PydanticAI, OpenAI Agents SDK, and LanceDB connectors with exact
-parity to `cowrie mcp-proxy --virtualize`.
+Backs the LangGraph, PydanticAI, and OpenAI Agents SDK connectors with exact
+parity to `cowrie mcp-proxy`.
 """
 
 from __future__ import annotations
@@ -21,7 +21,9 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 
 import cowrie
 
-DEFAULT_VIRTUALIZE_BYTES = 16_384
+# B2-b virtualization is OFF by default; opt-in >= 65536 for large logs / Minsky Spill Arena.
+DEFAULT_VIRTUALIZE_BYTES = 0
+OPT_IN_VIRTUALIZE_BYTES = 65_536
 MAX_VIRTUAL_ENTRIES = 512
 
 LOCAL_READONLY_TOOLS = frozenset(
@@ -199,7 +201,6 @@ class CowrieToolGuard:
         privileged_overrides: Optional[dict[str, str]] = None,
         max_virtual_entries: int = MAX_VIRTUAL_ENTRIES,
         atlas_max_chars: int = 1800,
-        stateless_verifier: Optional[cowrie.StatelessChallengeVerifier] = None,
         lease: Optional[dict[str, Any]] = None,
         lease_pubkey_hex: Optional[str] = None,
         high_risk_pubkey_hex: Optional[str] = None,
@@ -218,7 +219,6 @@ class CowrieToolGuard:
         self.session_id = str(session_id or "default")
         self.destination = str(destination or "local-tools")
         self.max_cap_ttl_secs = int(max_cap_ttl_secs)
-        self._stateless_verifier = stateless_verifier
 
         pk_hex = owner_pubkey_hex or os.environ.get("COWRIE_OWNER_PUBKEY", "")
         self.owner_pubkey: Optional[bytes] = bytes.fromhex(pk_hex) if len(pk_hex) == 64 else None
@@ -246,6 +246,7 @@ class CowrieToolGuard:
         self._wal: Optional[cowrie.Wal] = (
             cowrie.Wal(audit_wal_path, recover_torn_tail=True) if audit_wal_path else None
         )
+        self._wal_failed: bool = False
         derived_nonce_path = nonce_ledger_path or (f"{audit_wal_path}.nonces" if audit_wal_path else None)
         self._nonce_ledger = cowrie.DurableNonceLedger(derived_nonce_path)
         self._stats = {
@@ -285,8 +286,9 @@ class CowrieToolGuard:
                 try:
                     fr = cowrie.encode_json({"event": "refusal", **ev}, authority=cowrie.AUTH_SYS_POLICY)
                     self._wal.append_frame(fr, fsync=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._wal_failed = True
+                    sys.stderr.write(f"[cowrie][wal_error] refusal WAL append failed: {exc}\n")
         sys.stderr.write(
             f"[cowrie][refuse] ts={ev['ts']} session={self.session_id} reason={reason} tool={tool_name} detail={detail}\n"
         )
@@ -320,6 +322,9 @@ class CowrieToolGuard:
     def classify_tool(self, tool_name: str) -> str:
         if tool_name in self.privileged_overrides:
             return self.privileged_overrides[tool_name]
+        # Synthetic `cowrie_get` is read-only ONLY when virtualization is enabled (otherwise default-deny).
+        if tool_name == "cowrie_get" and self.virtualize_bytes > 0:
+            return "read_only"
         lower = tool_name.lower()
         if _RE_SHELL.search(lower):
             return "shell_exec"
@@ -348,7 +353,8 @@ class CowrieToolGuard:
         )
 
     def _canonical_call_args_hash(self, tool_args: Any) -> bytes:
-        safe_args = self._to_cowrie_safe({} if tool_args is None else tool_args)
+        # Do not escape reserved `$`-keys when hashing args so hashes match Rust `canonical_args_hash_value`.
+        safe_args = self._to_cowrie_safe({} if tool_args is None else tool_args, escape_sentinels=False)
         return cowrie.canonical_args_hash(safe_args)
 
     def _verify_all_tokens(
@@ -371,7 +377,6 @@ class CowrieToolGuard:
         batch_nonces: set[bytes] = set()
         with self._lock:
             # Fast-path O(1): single V2 capability token bound to exact session taint root snapshot
-            # (also makes StatelessChallengeVerifier work cleanly on multi-CID tainted sessions!).
             if tainted_items:
                 root_cid_bytes = cowrie.session_taint_root_cid([b for _, b in tainted_items])
                 root_cid_hex = root_cid_bytes.hex()
@@ -393,22 +398,7 @@ class CowrieToolGuard:
                         continue
                     if len(nonce_b) != 16:
                         continue
-                    if self._stateless_verifier is not None:
-                        if self._stateless_verifier.verify_and_consume(
-                            self.owner_pubkey,
-                            tok,
-                            expected_target_cid_34=root_cid_bytes,
-                            expected_action=resolved_action,
-                            expected_tool_name=tool_name,
-                            expected_args=args_hash,
-                            expected_destination=eff_dest,
-                            expected_session_id=eff_sess,
-                            now_unix=now,
-                            max_ttl_secs=self.max_cap_ttl_secs,
-                        ):
-                            return True
-                        continue
-                    if self._nonce_ledger.contains(nonce_b):
+                    if self._nonce_ledger.path is None and self._nonce_ledger.contains(nonce_b):
                         continue
                     if cowrie.verify_capability_v2(
                         self.owner_pubkey,
@@ -422,8 +412,9 @@ class CowrieToolGuard:
                         now_unix=now,
                         max_ttl_secs=self.max_cap_ttl_secs,
                     ):
-                        self._nonce_ledger.consume(nonce_b, expiry)
-                        return True
+                        if self._nonce_ledger.try_consume(nonce_b, expiry, now):
+                            return True
+                        continue
 
             for cid_hex, cid_bytes in tainted_items:
                 matched_pair: Optional[tuple[bytes, int]] = None
@@ -439,24 +430,9 @@ class CowrieToolGuard:
                         continue
                     if len(nonce_b) != 16:
                         continue
-                    if self._stateless_verifier is not None:
-                        ok = self._stateless_verifier.verify_and_consume(
-                            self.owner_pubkey,
-                            tok,
-                            expected_target_cid_34=cid_bytes,
-                            expected_action=resolved_action,
-                            expected_tool_name=tool_name,
-                            expected_args=args_hash,
-                            expected_destination=eff_dest,
-                            expected_session_id=eff_sess,
-                            now_unix=now,
-                            max_ttl_secs=self.max_cap_ttl_secs,
-                        )
-                        if ok:
-                            matched_pair = (nonce_b, expiry)
-                            break
-                        continue
-                    if self._nonce_ledger.contains(nonce_b) or nonce_b in batch_nonces:
+                    if nonce_b in batch_nonces or (
+                        self._nonce_ledger.path is None and self._nonce_ledger.contains(nonce_b)
+                    ):
                         continue
                     if cowrie.verify_capability_v2(
                         self.owner_pubkey,
@@ -476,9 +452,9 @@ class CowrieToolGuard:
                     return False
                 batch_nonces.add(matched_pair[0])
                 to_consume.append(matched_pair)
-            if self._stateless_verifier is None:
-                for nonce_b, exp in to_consume:
-                    self._nonce_ledger.consume(nonce_b, exp)
+            for nonce_b, exp in to_consume:
+                if not self._nonce_ledger.try_consume(nonce_b, exp, now):
+                    return False
         return True
 
     def revoke_lease(self, lease_id: str) -> None:
@@ -508,13 +484,14 @@ class CowrieToolGuard:
             ):
                 raise CowrieTaintBlockedError("lease", "renew", [lid], reason="ERR_LEASE_INVALID")
             nonce_b = bytes.fromhex(str(lease.get("nonce", "")))
-            if len(nonce_b) != 16 or self._nonce_ledger.contains(nonce_b):
+            if len(nonce_b) != 16:
                 raise CowrieTaintBlockedError("lease", "renew", [lid], reason="ERR_LEASE_REPLAYED")
             if lease.get("tier") == "T2" and self._tainted_cids:
                 cur_root = cowrie.session_taint_root(list(self._tainted_cids.values())).hex()
                 if str(lease.get("taint_root_at_issue", "")).lower() != cur_root:
                     raise CowrieTaintBlockedError("lease", "renew", [lid], reason="ERR_LEASE_TAINT_MISMATCH")
-            self._nonce_ledger.consume(nonce_b, int(lease.get("expires_at", now)))
+            if not self._nonce_ledger.try_consume(nonce_b, int(lease.get("expires_at", now)), now):
+                raise CowrieTaintBlockedError("lease", "renew", [lid], reason="ERR_LEASE_REPLAYED")
             self._active_lease = dict(lease)
             self._lease_startup_error = None
             self._lease_state = {
@@ -675,7 +652,7 @@ class CowrieToolGuard:
 
         lower = tool_name.lower()
         eff_action = resolved_action
-        if resolved_action not in self.privileged_overrides.values():
+        if tool_name not in self.privileged_overrides:
             if _RE_PUBLISH.search(lower):
                 eff_action = "publish"
             elif _RE_PAYMENT.search(lower):
@@ -717,7 +694,11 @@ class CowrieToolGuard:
                 _deny("ERR_LEASE_HIGH_RISK_REQUIRED", "t2_without_high_risk")
                 return
             with self._lock:
-                if st["tainted_reads_since_issue"] > 0:
+                cur_taint_mismatch = bool(self._tainted_cids) and (
+                    cowrie.session_taint_root(list(self._tainted_cids.values())).hex()
+                    != str(lease.get("taint_root_at_issue", "")).lower()
+                )
+                if st["tainted_reads_since_issue"] > 0 or cur_taint_mismatch:
                     _deny("ERR_LEASE_TAINT_MISMATCH", "t2_requires_fresh_approval_after_taint")
                     return
         if eff_action not in lease.get("allowed_actions", []):
@@ -769,8 +750,12 @@ class CowrieToolGuard:
                         authority=cowrie.AUTH_SYS_POLICY,
                     )
                     self._wal.append_frame(fr, fsync=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._wal_failed = True
+                    sys.stderr.write(f"[cowrie][wal_error] lease_action WAL append failed: {exc}\n")
+                    raise CowrieTaintBlockedError(
+                        tool_name, eff_action, ["wal_failed"], reason="ERR_AUDIT_WAL_FAILED"
+                    ) from exc
 
     def _check_secret_and_parents(self, tool_name: str, resolved_action: str, tool_args: Any) -> None:
         if isinstance(tool_args, dict) and "_cowrie_parents" in tool_args:
@@ -780,7 +765,7 @@ class CowrieToolGuard:
                     self._stats["blocked"] += 1
                 raise CowrieTaintBlockedError(tool_name, resolved_action, ["inband_parents_disabled"])
         if tool_args is not None:
-            sec = cowrie.find_secret_path(tool_args, self.allow_secret_paths)
+            sec = cowrie.find_secret_path(tool_args, self.allow_secret_paths, skip_top_control_keys=False)
             if sec is not None:
                 self._log_refusal("secret_path_blocked", tool_name, sec)
                 if self.mode == "enforce":
@@ -804,6 +789,13 @@ class CowrieToolGuard:
         self._check_secret_and_parents(tool_name, resolved_action, tool_args)
         if resolved_action == "read_only":
             return resolved_action
+        with self._lock:
+            wal_broken = self._wal_failed
+        if wal_broken:
+            self._log_refusal("audit_wal_failed", tool_name, "wal_failed")
+            with self._lock:
+                self._stats["blocked"] += 1
+            raise CowrieTaintBlockedError(tool_name, resolved_action, ["wal_failed"], reason="ERR_AUDIT_WAL_FAILED")
 
         now = int(time.time()) if now_unix is None else int(now_unix)
         if self.lease_mode_enabled:
@@ -878,6 +870,13 @@ class CowrieToolGuard:
         self._check_secret_and_parents(tool_name, resolved_action, tool_args)
         if resolved_action == "read_only":
             return resolved_action
+        with self._lock:
+            wal_broken = self._wal_failed
+        if wal_broken:
+            self._log_refusal("audit_wal_failed", tool_name, "wal_failed")
+            with self._lock:
+                self._stats["blocked"] += 1
+            raise CowrieTaintBlockedError(tool_name, resolved_action, ["wal_failed"], reason="ERR_AUDIT_WAL_FAILED")
 
         now = int(time.time()) if now_unix is None else int(now_unix)
         if self.lease_mode_enabled:
@@ -934,11 +933,11 @@ class CowrieToolGuard:
             self._stats["blocked"] += 1
         raise CowrieTaintBlockedError(tool_name, resolved_action, [c for c, _ in tainted_items])
 
-    def _to_cowrie_safe(self, obj: Any, depth: int = 0) -> Any:
+    def _to_cowrie_safe(self, obj: Any, depth: int = 0, *, escape_sentinels: bool = True) -> Any:
         """Convert arbitrary Python/JSON data into strict RFC 8259 Cowrie-safe values.
 
-        Handles `NaN`/`Infinity`/`-0.0`, escapes hostile reserved `$`-sentinel keys via `$map`,
-        and bounds recursion depth safely below Cowrie's `MAX_DEPTH = 64` DoS limit.
+        Handles `NaN`/`Infinity`/`-0.0`, escapes hostile reserved `$`-sentinel keys via `$map`
+        when `escape_sentinels=True`, and bounds recursion depth safely below Cowrie's `MAX_DEPTH = 64`.
         """
         import math
 
@@ -955,10 +954,10 @@ class CowrieToolGuard:
         if isinstance(obj, (bytes, bytearray)):
             return {"$bytes": bytes(obj).hex()}
         if isinstance(obj, (list, tuple)):
-            return [self._to_cowrie_safe(x, depth + 1) for x in obj]
+            return [self._to_cowrie_safe(x, depth + 1, escape_sentinels=escape_sentinels) for x in obj]
         if isinstance(obj, dict):
-            out = {str(k): self._to_cowrie_safe(v, depth + 1) for k, v in obj.items()}
-            if any(k in _RESERVED_SENTINELS for k in out):
+            out = {str(k): self._to_cowrie_safe(v, depth + 1, escape_sentinels=escape_sentinels) for k, v in obj.items()}
+            if escape_sentinels and any(k in _RESERVED_SENTINELS for k in out):
                 return {"$map": out}
             return out
         return str(obj)
@@ -1019,7 +1018,10 @@ class CowrieToolGuard:
         virtualized = self.virtualize_bytes > 0 and raw_bytes >= self.virtualize_bytes
         if virtualized:
             rendered = cowrie.project_virtual_atlas(frame, max_chars=self.atlas_max_chars)
-        elif self.compact_r2 and (was_structured or tainted):
+        elif tainted:
+            # Always keep Mealy fencing on tainted outputs even when compact_r2=False.
+            rendered = cowrie.project_r2_compact(frame) if self.compact_r2 else cowrie.project_lens(frame, "r2")
+        elif self.compact_r2 and was_structured:
             rendered = cowrie.project_r2_compact(frame)
         else:
             rendered = output if isinstance(output, str) else json.dumps(payload, separators=(",", ":"))
@@ -1038,7 +1040,11 @@ class CowrieToolGuard:
                         "ts": int(time.time()),
                     })
             if self._wal is not None:
-                self._wal.append_frame(frame, fsync=False)
+                try:
+                    self._wal.append_frame(frame, fsync=False)
+                except Exception as exc:
+                    self._wal_failed = True
+                    sys.stderr.write(f"[cowrie][wal_error] seal_output WAL append failed: {exc}\n")
             if virtualized:
                 self._stats["virtualized"] += 1
                 if handle not in self._virtual_store:
@@ -1071,6 +1077,64 @@ class CowrieToolGuard:
             meta={"cowrie": meta_cowrie},
         )
 
+    def register_sealed_frame(
+        self,
+        tool_name: str,
+        frame: bytes,
+        *,
+        virtualized: bool = False,
+        raw_bytes: Optional[int] = None,
+        rendered_bytes: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Register an already-encoded canonical COWR frame directly into taint, WAL, and virtual store
+        with exact CID/handle parity."""
+        ver = cowrie.verify_frame(frame)
+        cid_bytes: bytes = ver["cid"]
+        cid_hex = cid_bytes.hex()
+        auth = int(ver["authority"])
+        handle = cowrie.alpha_handle(cid_bytes)
+        tainted = cowrie.is_tainted(auth)
+        in_bytes = len(frame) if raw_bytes is None else int(raw_bytes)
+        out_bytes = in_bytes if rendered_bytes is None else int(rendered_bytes)
+
+        with self._lock:
+            self._stats["calls"] += 1
+            self._stats["bytes_in"] += in_bytes
+            self._stats["bytes_out"] += out_bytes
+            if tainted:
+                self._tainted_cids[cid_hex] = cid_bytes
+                if self._lease_state is not None:
+                    self._lease_state["tainted_reads_since_issue"] += 1
+                    self._lease_state["tainted_reads"].append({
+                        "after_seq": max(0, self._lease_state["next_seq"] - 1),
+                        "cid": cid_hex,
+                        "ts": int(time.time()),
+                    })
+            if self._wal is not None:
+                try:
+                    self._wal.append_frame(frame, fsync=False)
+                except Exception as exc:
+                    self._wal_failed = True
+                    sys.stderr.write(f"[cowrie][wal_error] register_sealed_frame WAL append failed: {exc}\n")
+            if virtualized:
+                self._stats["virtualized"] += 1
+                if handle not in self._virtual_store:
+                    if len(self._virtual_order) >= self.max_virtual_entries:
+                        old = self._virtual_order.popleft()
+                        self._virtual_store.pop(old, None)
+                    self._virtual_order.append(handle)
+                self._virtual_store[handle] = _VirtualEntry(
+                    cid=cid_bytes, cid_hex=cid_hex, frame=frame, authority=auth
+                )
+        return {
+            "tool_name": tool_name,
+            "cid": cid_hex,
+            "handle": handle,
+            "authority": auth,
+            "tainted": tainted,
+            "virtualized": virtualized,
+        }
+
     def cowrie_get(
         self,
         handle: str,
@@ -1089,6 +1153,13 @@ class CowrieToolGuard:
         if tainted:
             with self._lock:
                 self._tainted_cids[entry.cid_hex] = entry.cid
+                if self._lease_state is not None:
+                    self._lease_state["tainted_reads_since_issue"] += 1
+                    self._lease_state["tainted_reads"].append({
+                        "after_seq": max(0, self._lease_state["next_seq"] - 1),
+                        "cid": entry.cid_hex,
+                        "ts": int(time.time()),
+                    })
         slice_text = cowrie.query_frame_slice(
             entry.frame,
             pointer=pointer,
@@ -1121,8 +1192,7 @@ class CowrieToolGuard:
             if args:
                 call_obj["args"] = list(args)
             for k, v in kwargs.items():
-                if not str(k).startswith("_cowrie_") or k == "_cowrie_parents":
-                    call_obj[str(k)] = v
+                call_obj[str(k)] = v
             return call_obj
 
         if inspect.iscoroutinefunction(fn):
@@ -1131,10 +1201,12 @@ class CowrieToolGuard:
                 tokens = kwargs.pop("_cowrie_cap_v2", None)
                 if tokens is None:
                     tokens = kwargs.pop("_cowrie_declassify", None)
+                else:
+                    kwargs.pop("_cowrie_declassify", None)
                 call_args = _extract_call_args(args, kwargs)
-                kwargs.pop("_cowrie_parents", None)
+                clean_kwargs = {k: v for k, v in kwargs.items() if not str(k).startswith("_cowrie_")}
                 await self.acheck_before_call(tool_name, action=action, tool_args=call_args, declassify_tokens=tokens)
-                raw = await fn(*args, **kwargs)
+                raw = await fn(*args, **clean_kwargs)
                 sealed = self.seal_output(tool_name, raw, untrusted=untrusted)
                 return sealed if return_sealed else sealed.rendered_text
 
@@ -1145,10 +1217,12 @@ class CowrieToolGuard:
             tokens = kwargs.pop("_cowrie_cap_v2", None)
             if tokens is None:
                 tokens = kwargs.pop("_cowrie_declassify", None)
+            else:
+                kwargs.pop("_cowrie_declassify", None)
             call_args = _extract_call_args(args, kwargs)
-            kwargs.pop("_cowrie_parents", None)
+            clean_kwargs = {k: v for k, v in kwargs.items() if not str(k).startswith("_cowrie_")}
             self.check_before_call(tool_name, action=action, tool_args=call_args, declassify_tokens=tokens)
-            raw = fn(*args, **kwargs)
+            raw = fn(*args, **clean_kwargs)
             sealed = self.seal_output(tool_name, raw, untrusted=untrusted)
             return sealed if return_sealed else sealed.rendered_text
 

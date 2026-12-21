@@ -233,61 +233,55 @@ mod tests {
     }
 
     #[test]
-    fn step2_four_real_adapters_agree_and_missing_toolchain_is_unavailable() {
-        use crate::adapters::{BendLeanOracle, PythonOracle, RustOracle, WasmOracle};
+    fn step2_three_real_adapters_agree_and_missing_toolchain_is_unavailable() {
+        use crate::adapters::{PythonOracle, RustOracle, WasmOracle};
         use crate::ops::decode_hex;
 
         let root = repo_root();
         let rust = RustOracle::new();
         let py = PythonOracle::new(&root);
         let wasm = WasmOracle::new(&root);
-        let bend = BendLeanOracle::new(&root);
 
         assert!(rust.is_available());
         assert!(py.is_available(), "py oracle unavailable: {}", py.detail());
         assert!(wasm.is_available(), "wasm oracle unavailable: {}", wasm.detail());
-        assert!(bend.is_available(), "bend oracle unavailable: {}", bend.detail());
 
-        // 1. Valid canonical fixint 0 (`434f5752010201000040`) -> all 4 accept, rust/py/wasm match exact CID
+        // 1. Valid canonical fixint 0 (`434f5752010201000040`) -> all 3 accept, rust/py/wasm match exact CID
         let ok_frame = decode_hex("434f5752010201000040").unwrap();
         let r_ok = rust.eval(&ok_frame);
         let p_ok = py.eval(&ok_frame);
         let w_ok = wasm.eval(&ok_frame);
-        let b_ok = bend.eval(&ok_frame);
         assert_eq!(r_ok.code, Some(0));
         assert_eq!(p_ok.code, Some(0));
         assert_eq!(w_ok.code, Some(0));
-        assert_eq!(b_ok.code, Some(0));
         assert!(r_ok.cid.is_some());
         assert_eq!(r_ok.cid, p_ok.cid);
         assert_eq!(r_ok.cid, w_ok.cid);
         assert_eq!(r_ok.bytes.as_deref(), Some(ok_frame.as_slice()));
         assert_eq!(w_ok.bytes.as_deref(), Some(ok_frame.as_slice()));
 
-        // 2. -0.0 float (`N07_neg_zero_float`) -> all 4 reject with ERR_NON_CANONICAL_FLOAT (8)
+        // 2. -0.0 float (`N07_neg_zero_float`) -> all 3 reject with ERR_NON_CANONICAL_FLOAT (8)
         let neg_zero = decode_hex("434f57520102010000040000000000000080").unwrap();
         assert_eq!(rust.eval(&neg_zero).code, Some(8));
         assert_eq!(py.eval(&neg_zero).code, Some(8));
         assert_eq!(wasm.eval(&neg_zero).code, Some(8));
-        assert_eq!(bend.eval(&neg_zero).code, Some(8));
 
-        // 3. Bad header flags (`N03_nonzero_flags`) -> all 4 reject with ERR_NON_CANONICAL_FLAGS (4)
+        // 3. Bad header flags (`N03_nonzero_flags`) -> all 3 reject with ERR_NON_CANONICAL_FLAGS (4)
         let bad_flags = decode_hex("434f5752010201010040").unwrap();
         assert_eq!(rust.eval(&bad_flags).code, Some(4));
         assert_eq!(py.eval(&bad_flags).code, Some(4));
         assert_eq!(wasm.eval(&bad_flags).code, Some(4));
-        assert_eq!(bend.eval(&bad_flags).code, Some(4));
 
-        // 4. Absent Bend toolchain MUST report UNAVAILABLE (code: None), NEVER PASS
-        let saved = std::env::var("COWRIE_BEND_MJS").ok();
-        std::env::set_var("COWRIE_BEND_MJS", "/nonexistent/missing_bend_kernel.mjs");
-        let missing_bend = BendLeanOracle::new(&root);
+        // 4. Absent WASM artifact MUST report UNAVAILABLE (code: None), NEVER PASS
+        let saved = std::env::var("COWRIE_WASM_PATH").ok();
+        std::env::set_var("COWRIE_WASM_PATH", "/nonexistent/missing_cowrie_core.wasm");
+        let missing_wasm = WasmOracle::new(&root);
         match saved {
-            Some(v) => std::env::set_var("COWRIE_BEND_MJS", v),
-            None => std::env::remove_var("COWRIE_BEND_MJS"),
+            Some(v) => std::env::set_var("COWRIE_WASM_PATH", v),
+            None => std::env::remove_var("COWRIE_WASM_PATH"),
         }
-        assert!(!missing_bend.is_available());
-        let out_missing = missing_bend.eval(&ok_frame);
+        assert!(!missing_wasm.is_available());
+        let out_missing = missing_wasm.eval(&ok_frame);
         assert!(out_missing.is_unavailable());
         assert_eq!(out_missing, Outcome::unavailable());
     }
@@ -295,7 +289,7 @@ mod tests {
     #[test]
     fn step3_manifest_has_at_least_60_cases_preserves_ported_ids_and_passes_all_oracles() {
         use std::collections::HashSet;
-        use crate::adapters::{BendLeanOracle, PythonOracle, RustOracle, WasmOracle};
+        use crate::adapters::{PythonOracle, RustOracle, WasmOracle};
         use crate::manifest::load_manifest_path;
 
         let root = repo_root();
@@ -320,12 +314,11 @@ mod tests {
             assert!(ids.contains(id), "missing ported case id '{}'", id);
         }
 
-        // Run entire manifest across all 4 real adapters
+        // Run entire manifest across all 3 real adapters (Rust, Python, WASM)
         let oracles: Vec<Box<dyn Oracle>> = vec![
             Box::new(RustOracle::new()),
             Box::new(PythonOracle::new(&root)),
             Box::new(WasmOracle::new(&root)),
-            Box::new(BendLeanOracle::new(&root)),
         ];
         let summary = run_cases(&cases, &oracles, &abi, &RunOptions::default()).unwrap();
         assert!(
@@ -348,7 +341,7 @@ mod tests {
         let abi = AbiTable::load(&root.join("harness/err_codes.json")).unwrap();
         let manifest = r#"
 {"id":"F_DISAGREE_CID","cls":"test","seed_hex":"434f5752010201000040","ops":[],"expect":{"accept":true},"oracles":["rust","py"],"max_allocs":null,"note":"cid disagree"}
-{"id":"F_UNAVAIL_ORACLE","cls":"test","seed_hex":"434f5752010201000040","ops":[],"expect":{"code":"ERR_BAD_MAGIC"},"oracles":["rust","bend"],"max_allocs":null,"note":"missing bend"}
+{"id":"F_UNAVAIL_ORACLE","cls":"test","seed_hex":"434f5752010201000040","ops":[],"expect":{"code":"ERR_BAD_MAGIC"},"oracles":["rust","wasm"],"max_allocs":null,"note":"missing wasm"}
 {"id":"F_EXPECT_FAIL","cls":"test","seed_hex":"434f5752010201000040","ops":[],"expect":{"code":"ERR_BAD_MAGIC"},"oracles":["rust"],"max_allocs":null,"note":"expect fail"}
 "#;
         let cases = parse_jsonl_str(manifest, "inline", &abi).unwrap();
@@ -416,7 +409,7 @@ mod tests {
                 name: "rust",
                 outcome: Outcome::err(2),
             }),
-            Box::new(UnavailOracle("bend", "Bend toolchain absent")),
+            Box::new(UnavailOracle("wasm", "WASM artifact absent")),
         ];
         let sum_un = run_cases(&cases[1..2], &oracles_unavail, &abi, &RunOptions::default()).unwrap();
         assert_eq!(sum_un.exit_code(), 2);
@@ -424,7 +417,7 @@ mod tests {
         print_failures(&mut fbuf, &sum_un, &abi, Some(witness)).unwrap();
         let fout = String::from_utf8(fbuf).unwrap();
         assert!(
-            fout.contains("UNAVAILABLE REQUIRED ORACLE: bend"),
+            fout.contains("UNAVAILABLE REQUIRED ORACLE: wasm"),
             "missing oracle name in summary: {}",
             fout
         );
@@ -434,7 +427,7 @@ mod tests {
             fout
         );
         assert!(
-            fout.contains("Bend toolchain absent"),
+            fout.contains("WASM artifact absent"),
             "missing detail in UNAVAILABLE output: {}",
             fout
         );
@@ -550,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn step5_container_builders_are_deterministic_and_cover_all_five_formats() {
+    fn step5_container_builders_are_deterministic_and_cover_all_three_formats() {
         use std::collections::HashSet;
         use crate::adapters::RustOracle;
         use crate::builders::{build_all_container_seeds, compress_zeros_to_seed_and_ops};
@@ -558,10 +551,10 @@ mod tests {
 
         let root = repo_root();
         let seeds = build_all_container_seeds();
-        assert_eq!(seeds.len(), 7, "expected 7 container seeds");
+        assert_eq!(seeds.len(), 5, "expected 5 container seeds");
 
         let containers: HashSet<&str> = seeds.iter().map(|s| s.container.as_str()).collect();
-        for req in ["cwrf", "cwsp", "cwiv", "cwzm", "cwal"] {
+        for req in ["cwrf", "cwsp", "cwal"] {
             assert!(containers.contains(req), "missing container builder for {}", req);
         }
 

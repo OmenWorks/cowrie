@@ -1,6 +1,6 @@
 //! Plane D: Out-of-band Authority lanes and Causal-DAG Sticky Taint Membrane (`BIT_TAINTED = 0x80`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::CowrieError;
 
 pub const AUTH_SYS_POLICY: u8    = 0x01;
@@ -272,6 +272,157 @@ impl TrustLedger {
     }
 }
 
+// =========================================================================
+// TWO-LEVEL PHYSICAL QUARANTINE THEOREM (`FrameTaintScope`)
+// =========================================================================
+
+pub const QUARANTINE_PROPAGATED: u8 = 0;
+pub const QUARANTINE_LEVEL1_ATTENTION: u8 = 1;
+pub const QUARANTINE_LEVEL2_NON_INTERFERENCE: u8 = 2;
+
+const MAX_FRAME_TAINT_DEPTH: usize = 4096;
+
+/// Physical quarantine verdict emitted when popping a speculative/child Minsky frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum QuarantineVerdict {
+    /// Taint was unioned into the parent frame (capsule non-empty, register leaked, or world mutated).
+    Propagated = QUARANTINE_PROPAGATED,
+    /// Level 1 (Attention Quarantine): child live taint dropped because capsule is empty,
+    /// registers are clean, and external world is untouched (side-channel isolation not claimed).
+    Level1Attention = QUARANTINE_LEVEL1_ATTENTION,
+    /// Level 2 (Non-Interference): Level 1 plus isolated compute budget and opaque handle discipline.
+    Level2NonInterference = QUARANTINE_LEVEL2_NON_INTERFERENCE,
+}
+
+/// LIFO stack of frame taint sets implementing the Omen-Minsky Two-Level Physical Quarantine Theorem.
+///
+/// Invariants:
+/// - Always holds `depth >= 1` (frame `0` is the root session frame and cannot be popped/committed).
+/// - `history_cids` is strictly monotonic: dropping live taint on quarantined `pop()` NEVER erases
+///   the audit record of what tainted CIDs entered the session.
+/// - `live_root()` computes the exact `COWRIE_TAINT_SET_V1` digest (`0x53 0x20 || sha256(...)`)
+///   over the sorted, deduplicated union of currently active frames.
+#[derive(Clone, Debug)]
+pub struct FrameTaintScope {
+    frames: Vec<HashSet<[u8; 34]>>,
+    history_cids: HashSet<[u8; 34]>,
+}
+
+impl Default for FrameTaintScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameTaintScope {
+    pub fn new() -> Self {
+        Self {
+            frames: vec![HashSet::new()],
+            history_cids: HashSet::new(),
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Push a new isolated child frame onto the LIFO taint stack.
+    pub fn push(&mut self) -> Result<usize, CowrieError> {
+        if self.frames.len() >= MAX_FRAME_TAINT_DEPTH {
+            return Err(CowrieError::MaxDepth);
+        }
+        self.frames.push(HashSet::new());
+        Ok(self.frames.len())
+    }
+
+    /// Record a tainted 34-byte CID in both the active top frame and the monotonic audit history.
+    pub fn record_cid(&mut self, cid: [u8; 34]) {
+        if let Some(top) = self.frames.last_mut() {
+            top.insert(cid);
+        }
+        self.history_cids.insert(cid);
+    }
+
+    /// Pop the active child frame under the Two-Level Physical Quarantine predicate.
+    ///
+    /// - If `cap_empty && regs_clean && world_clean`: drops the child frame's live taint without
+    ///   merging into the parent, returning `Level2NonInterference` when `budget_isolated && handle_opaque`
+    ///   else `Level1Attention`. `history_cids` is never shrunk.
+    /// - Otherwise: unions the child frame's taint into the parent frame and returns `Propagated`.
+    pub fn pop(
+        &mut self,
+        cap_empty: bool,
+        regs_clean: bool,
+        world_clean: bool,
+        budget_isolated: bool,
+        handle_opaque: bool,
+    ) -> Result<QuarantineVerdict, CowrieError> {
+        if self.frames.len() <= 1 {
+            return Err(CowrieError::InvalidContract);
+        }
+        let child = self.frames.pop().unwrap();
+        if cap_empty && regs_clean && world_clean {
+            let verdict = if budget_isolated && handle_opaque {
+                QuarantineVerdict::Level2NonInterference
+            } else {
+                QuarantineVerdict::Level1Attention
+            };
+            Ok(verdict)
+        } else {
+            if let Some(parent) = self.frames.last_mut() {
+                parent.extend(child);
+            }
+            Ok(QuarantineVerdict::Propagated)
+        }
+    }
+
+    /// Commit the active child frame into its parent, unconditionally unioning live taint upward.
+    pub fn commit(&mut self) -> Result<(), CowrieError> {
+        if self.frames.len() <= 1 {
+            return Err(CowrieError::InvalidContract);
+        }
+        let child = self.frames.pop().unwrap();
+        if let Some(parent) = self.frames.last_mut() {
+            parent.extend(child);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff any currently live frame on the stack holds at least one tainted CID.
+    pub fn is_tainted(&self) -> bool {
+        self.frames.iter().any(|f| !f.is_empty())
+    }
+
+    /// Returns the deduplicated union of all currently live tainted CIDs across active frames.
+    pub fn live_cids(&self) -> Vec<[u8; 34]> {
+        let mut union: HashSet<[u8; 34]> = HashSet::new();
+        for f in &self.frames {
+            union.extend(f.iter().copied());
+        }
+        let mut out: Vec<[u8; 34]> = union.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Computes `(root_32, root_cid_34)` under `COWRIE_TAINT_SET_V1\0` (`0x53 0x20 || sha256(...)`)
+    /// over the union of all currently live frames.
+    pub fn live_root(&self) -> ([u8; 32], [u8; 34]) {
+        let cids = self.live_cids();
+        let root_32 = crate::ed25519::compute_session_taint_root(&cids);
+        let mut root_cid_34 = [0u8; 34];
+        root_cid_34[0] = crate::ed25519::TAINT_SET_CID_PREFIX[0];
+        root_cid_34[1] = crate::ed25519::TAINT_SET_CID_PREFIX[1];
+        root_cid_34[2..34].copy_from_slice(&root_32);
+        (root_32, root_cid_34)
+    }
+
+    /// Monotonic count of unique tainted CIDs ever recorded in this session (never decreases on `pop`).
+    pub fn history_len(&self) -> usize {
+        self.history_cids.len()
+    }
+}
+
 fn percent_decode_uri(s: &str) -> String {
     let b = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
@@ -479,8 +630,7 @@ pub fn is_secret_path(raw: &str, allowlist: &[String]) -> bool {
         candidates.push(lexical_normalize_path(u));
     }
 
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut resolved_for_allow = lexical_normalize_path(&expanded);
+    let mut resolved_probes: Vec<String> = Vec::new();
     #[cfg(unix)]
     {
         for probe in std::iter::once(&expanded).chain(unescaped.iter()) {
@@ -488,9 +638,18 @@ pub fn is_secret_path(raw: &str, allowlist: &[String]) -> bool {
             if let Some(canon) = resolve_path_deepest(p) {
                 if let Some(s) = canon.to_str() {
                     candidates.push(s.to_string());
-                    resolved_for_allow = s.to_string();
+                    resolved_probes.push(s.to_string());
+                    continue;
                 }
             }
+            resolved_probes.push(lexical_normalize_path(probe));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        resolved_probes.push(lexical_normalize_path(&expanded));
+        if let Some(ref u) = unescaped {
+            resolved_probes.push(lexical_normalize_path(u));
         }
     }
 
@@ -517,7 +676,7 @@ pub fn is_secret_path(raw: &str, allowlist: &[String]) -> bool {
         })
     };
 
-    // If any candidate is secret, ONLY permit if the final resolved canonical candidate is explicitly allowlisted.
+    // If any candidate is secret, ONLY permit if EVERY resolved canonical probe is explicitly allowlisted.
     let mut is_secret = false;
     for cand in &candidates {
         if path_looks_secret(cand) {
@@ -528,7 +687,7 @@ pub fn is_secret_path(raw: &str, allowlist: &[String]) -> bool {
     if !is_secret {
         return false;
     }
-    !check_allow(&resolved_for_allow)
+    !( !resolved_probes.is_empty() && resolved_probes.iter().all(|rp| check_allow(rp)) )
 }
 
 fn path_looks_secret(path: &str) -> bool {
@@ -606,7 +765,26 @@ fn is_cowrie_control_key(k: &str) -> bool {
 
 /// Recursively scan a JSON/COWR tool arguments value for any secret-path references (direct paths,
 /// `file://` URIs, or path-like tokens inside command strings) not covered by `allowlist`.
+/// Cowrie control keys (`_cowrie_cap_v2`, `_cowrie_declassify`, `_cowrie_parents`) are skipped ONLY
+/// at the top level (depth 0), never inside nested maps or arrays.
 pub fn find_secret_path_in_value(val: &crate::canonical::Value, allowlist: &[String]) -> Option<String> {
+    find_secret_path_in_value_inner(val, allowlist, true)
+}
+
+/// Strictly scan a JSON/COWR value for secret-path references without skipping ANY keys (including
+/// `_cowrie_*` keys). Use on `params.arguments` and `resources/read` params where control tokens do not live.
+pub fn find_secret_path_in_value_strict(
+    val: &crate::canonical::Value,
+    allowlist: &[String],
+) -> Option<String> {
+    find_secret_path_in_value_inner(val, allowlist, false)
+}
+
+fn find_secret_path_in_value_inner(
+    val: &crate::canonical::Value,
+    allowlist: &[String],
+    skip_top_control_keys: bool,
+) -> Option<String> {
     match val {
         crate::canonical::Value::Str(s) => {
             if is_secret_path(s, allowlist) {
@@ -666,7 +844,7 @@ pub fn find_secret_path_in_value(val: &crate::canonical::Value, allowlist: &[Str
         }
         crate::canonical::Value::Array(items) => {
             for item in items {
-                if let Some(hit) = find_secret_path_in_value(item, allowlist) {
+                if let Some(hit) = find_secret_path_in_value_inner(item, allowlist, false) {
                     return Some(hit);
                 }
             }
@@ -674,10 +852,10 @@ pub fn find_secret_path_in_value(val: &crate::canonical::Value, allowlist: &[Str
         }
         crate::canonical::Value::Map(entries) => {
             for (k, v) in entries {
-                if is_cowrie_control_key(k) {
+                if skip_top_control_keys && is_cowrie_control_key(k) {
                     continue;
                 }
-                if let Some(hit) = find_secret_path_in_value(v, allowlist) {
+                if let Some(hit) = find_secret_path_in_value_inner(v, allowlist, false) {
                     return Some(hit);
                 }
             }

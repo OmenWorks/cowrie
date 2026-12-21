@@ -69,7 +69,7 @@ fn is_hidden_or_control_spoof(ch: char) -> bool {
 /// so embedded content can never forge `<<<END:COWRIE ...>>>`, `<<<COWRIE:R2 ...>>>`, or `<|im_end|>`,
 /// even under arbitrary `>= 3` runs (`<<<<END:COWRIE>>>>`) or zero-width splitting (`<\u{200B}<\u{200B}<`).
 ///
-/// Implemented as a formally verified 3-state Mealy transducer (`formal/CowrieKernel.bend`,
+/// Implemented as a formally verified 3-state Mealy transducer (`formal/lean/Cowrie/Fence.lean`,
 /// `L07_fence_no_triple` & `L08_fence_safe_identity`): tracks the emitted trailing `<` / `>`
 /// run in `{0, 1, 2}` and injects `\` before any 3rd consecutive bracket, resetting the run to `1`.
 #[inline]

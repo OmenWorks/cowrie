@@ -7,16 +7,11 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Cowrie: 16 KB-aligned content-addressed AI container, Profile E/C verified KV StatePages, S3 capsules, Capability V2, Autonomy Leases, and offline verify-bundle core."
+description = "Cowrie Core: 16 KB-aligned content-addressed AI container, CWSP v1/v2 StatePages, FrameTaintScope quarantine, Capability V2, CWRF adapter packs, and offline verify-bundle core."
 
 [lib]
 name = "cowrie_core"
 crate-type = ["rlib", "cdylib", "staticlib"]
-
-[features]
-default = ["ivf", "zonemap"]
-ivf = []
-zonemap = []
 
 [dependencies]
 # Zero external dependencies: compiles offline in <2s with minimal supply-chain surface.

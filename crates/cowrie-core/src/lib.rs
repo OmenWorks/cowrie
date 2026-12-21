@@ -6,17 +6,12 @@ pub mod canonical;
 pub mod ed25519;
 pub mod evidence;
 pub mod ffi;
-#[cfg(feature = "ivf")]
-pub mod ivf;
-pub mod lease;
 pub mod lens;
 pub mod sha256;
 pub mod shard;
 pub mod trust;
 #[cfg(unix)]
 pub mod wal;
-#[cfg(all(unix, feature = "zonemap"))]
-pub mod zonemap;
 
 use std::fmt;
 
@@ -500,61 +495,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[cfg(feature = "ivf")]
-    #[test]
-    fn colocated_16kb_ivf_simd_bounds_and_c_abi() {
-        use ivf::*;
-        // Verify AVX2/NEON SIMD dot_i8 matches scalar across negative values and odd lengths
-        for &d in &[15usize, 16, 31, 32, 33, 64, 512, 519] {
-            let va: Vec<i8> = (0..d).map(|i| ((i as i32 * 37 - 128) & 0xFF) as i8).collect();
-            let vb: Vec<i8> = (0..d).map(|i| ((i as i32 * 73 - 64) & 0xFF) as i8).collect();
-            assert_eq!(dot_i8(&va, &vb), dot_i8_scalar(&va, &vb));
-        }
-
-        let path = std::env::temp_dir().join("cowrie_colocated_ivf_v11_test.cwiv");
-        let dim = 64usize;
-        let mut centroids = vec![0i8; 4 * dim];
-        for d in 0..dim {
-            centroids[2 * dim + d] = 100;
-            centroids[0 * dim + d] = -50;
-        }
-        let mut c2_embs = Vec::new();
-        let mut c2_meta = Vec::new();
-        c2_embs.extend(std::iter::repeat(127i8).take(dim));
-        c2_meta.push(VecMeta { scale: 1.0, conf: 0.99, orig_id: 999, auth: AUTH_UNTRUSTED_EXT, pad: [0; 3] });
-        c2_embs.extend(std::iter::repeat(90i8).take(dim));
-        c2_meta.push(VecMeta { scale: 1.0, conf: 0.95, orig_id: 42, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] });
-
-        let dummy_e = vec![-20i8; dim];
-        let dummy_m = vec![VecMeta { scale: 1.0, conf: 0.9, orig_id: 1, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }];
-        let clusters: Vec<(&[i8], &[VecMeta])> = vec![
-            (&dummy_e, &dummy_m),
-            (&dummy_e, &dummy_m),
-            (&c2_embs, &c2_meta),
-            (&dummy_e, &dummy_m),
-        ];
-        let total = write_colocated_ivf_shard(&path, dim as u32, &centroids, &clusters).unwrap();
-        assert_eq!(total as usize % PAGE_ALIGN, 0);
-
-        let reader = ColocatedIvfReader::open(&path).unwrap();
-        let q = vec![100i8; dim];
-        let (hits, bytes_read) = reader.search_trusted(&q, 2, 5, 0.70).unwrap();
-        assert!(bytes_read < total as usize);
-        assert_eq!(hits[0].orig_id, 42);
-        assert!(hits.iter().all(|h| !is_tainted(h.auth)));
-
-        // [HIGH-02] Corrupt TOC vec_count to exceed disk_len -> must fail closed in open(), NOT panic!
-        let mut corrupt = std::fs::read(&path).unwrap();
-        let off_toc = u64::from_le_bytes(corrupt[24..32].try_into().unwrap()) as usize;
-        corrupt[off_toc + 16..off_toc + 20].copy_from_slice(&999_999u32.to_le_bytes());
-        let bad_path = std::env::temp_dir().join("cowrie_colocated_ivf_bad.cwiv");
-        std::fs::write(&bad_path, &corrupt).unwrap();
-        assert_eq!(ColocatedIvfReader::open(&bad_path).err(), Some(CowrieError::InvalidContract));
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&bad_path);
-    }
-
     #[test]
     fn ed25519_rfc8032_vectors_and_scoped_declassification() {
         use ed25519::*;
@@ -614,62 +554,9 @@ mod tests {
         );
     }
 
-    #[cfg(all(unix, feature = "zonemap"))]
-    #[test]
-    fn zoned_shard_16kb_point_and_secondary_range_with_merkle_and_taint() {
-        use zonemap::*;
-        let path = std::env::temp_dir().join("cowrie_zoned_shard_v12_test.cwzm");
-        let _ = std::fs::remove_file(&path);
-
-        let mut encoded: Vec<(i64, i64, Vec<u8>)> = Vec::with_capacity(2000);
-        for i in 0..2000i64 {
-            let auth = if i == 777 { AUTH_UNTRUSTED_EXT } else { AUTH_VERIFIED_TOOL };
-            let v = parse_json_to_value(&format!(r#"{{"id":{},"lat_us":{},"msg":"telemetry-row-{}"}}"#, i, i * 10, i)).unwrap();
-            let w = encode_frame(&v, auth, EPI_OBSERVED).unwrap();
-            encoded.push((i, i * 10, w));
-        }
-        let mut recs: Vec<ZonedRecord<'_>> = encoded
-            .iter()
-            .map(|(k, s, f)| ZonedRecord { primary_key: *k, secondary_val: *s, frame: f.as_slice() })
-            .collect();
-
-        let (total_bytes, page_count, _root) = write_zoned_shard(&path, &mut recs).unwrap();
-        assert!(page_count >= 6 && total_bytes as usize % PAGE_ALIGN == 0);
-
-        let reader = ZonedShardReader::open(&path).unwrap();
-        // Narrow primary range [775..=780] (6 rows, 1 of which is 0x04 tainted -> 5 trusted rows, <= 2 pages read!)
-        let (hits_trusted, bread) = reader.query_key_range(775, 780, true, true).unwrap();
-        assert_eq!(hits_trusted.len(), 5);
-        assert!(hits_trusted.iter().all(|h| h.primary_key != 777));
-        assert!(bread <= 2 * PAGE_ALIGN);
-
-        // Secondary Zone-Map pruned range [19900..=19990] (last 10 rows -> reads only tail page!)
-        let (sec_hits, sec_bread) = reader.query_secondary_range(19900, 19990, true, true).unwrap();
-        assert_eq!(sec_hits.len(), 10);
-        assert!(sec_bread <= 2 * PAGE_ALIGN);
-
-        // Flip 1 bit inside Data Page 0 -> caught by per-page SHA-NI Merkle verification!
-        let mut raw = std::fs::read(&path).unwrap();
-        raw[PAGE_ALIGN + 200] ^= 0x01;
-        std::fs::write(&path, &raw).unwrap();
-        let reader_bad = ZonedShardReader::open(&path).unwrap();
-        assert_eq!(reader_bad.query_key_range(0, 5, true, true).unwrap_err(), CowrieError::RootMismatch);
-
-        // [FORMAL-F2] Flip 1 bit inside Zone-Map fence min_key/max_key directory -> caught at open() by Merkle root!
-        raw[PAGE_ALIGN + 200] ^= 0x01; // restore data page
-        let zm_off = u64::from_le_bytes(raw[32..40].try_into().unwrap()) as usize;
-        raw[zm_off + 2] ^= 0x01;
-        std::fs::write(&path, &raw).unwrap();
-        assert!(matches!(
-            ZonedShardReader::open(&path).err(),
-            Some(CowrieError::RootMismatch | CowrieError::InvalidContract)
-        ));
-        let _ = std::fs::remove_file(&path);
-    }
-
     #[cfg(unix)]
     #[test]
-    fn wal_hash_chain_torn_tail_recovery_and_live_ivf_compaction() {
+    fn wal_hash_chain_torn_tail_recovery() {
         use wal::*;
         let wal_path = std::env::temp_dir().join("cowrie_v12_test.cwwal");
         let shard_out = std::env::temp_dir().join("cowrie_v12_compacted.cowrie");
@@ -710,41 +597,6 @@ mod tests {
         raw_wal[48] ^= 0x01;
         std::fs::write(&wal_path, &raw_wal).unwrap();
         assert!(WalStore::open(&wal_path, true).is_err());
-
-        // LiveIvfStore delta append + search + LSM compaction
-        #[cfg(feature = "ivf")]
-        {
-            use ivf::*;
-            let ivf_path = std::env::temp_dir().join("cowrie_live_ivf_base.cwiv");
-            let ivf_wal = std::env::temp_dir().join("cowrie_live_ivf.cwwal");
-            let ivf_comp = std::env::temp_dir().join("cowrie_live_ivf_compacted.cwiv");
-            let _ = std::fs::remove_file(&ivf_path);
-            let _ = std::fs::remove_file(&ivf_wal);
-            let _ = std::fs::remove_file(&ivf_comp);
-
-            let dim = 32usize;
-            let mut cents = vec![0i8; 2 * dim];
-            for d in 0..dim { cents[d] = 100; cents[dim + d] = -100; }
-            let c0_e = vec![50i8; dim];
-            let c0_m = vec![VecMeta { scale: 1.0, conf: 0.9, orig_id: 1, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }];
-            write_colocated_ivf_shard(&ivf_path, dim as u32, &cents, &[(&c0_e, &c0_m), (&c0_e, &c0_m)]).unwrap();
-
-            let mut store = LiveIvfStore::open(&ivf_path, &ivf_wal).unwrap();
-            store.append_vector(&vec![120i8; dim], VecMeta { scale: 1.0, conf: 0.99, orig_id: 777, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }, true).unwrap();
-            store.append_vector(&vec![127i8; dim], VecMeta { scale: 1.0, conf: 0.99, orig_id: 666, auth: AUTH_UNTRUSTED_EXT, pad: [0; 3] }, true).unwrap();
-
-            let (hits, _) = store.search_trusted(&vec![100i8; dim], 1, 5, 0.5).unwrap();
-            assert_eq!(hits[0].orig_id, 777); // Live WAL delta hit ranked #1 while 0x04 id=666 blocked!
-            assert!(hits.iter().all(|h| h.orig_id != 666));
-
-            store.compact_to_cwiv(&ivf_comp).unwrap();
-            let reader2 = ColocatedIvfReader::open(&ivf_comp).unwrap();
-            let (hits2, _) = reader2.search_trusted(&vec![100i8; dim], 1, 5, 0.5).unwrap();
-            assert_eq!(hits2[0].orig_id, 777);
-            let _ = std::fs::remove_file(&ivf_path);
-            let _ = std::fs::remove_file(&ivf_wal);
-            let _ = std::fs::remove_file(&ivf_comp);
-        }
 
         let _ = std::fs::remove_file(&wal_path);
         let _ = std::fs::remove_file(&shard_out);
@@ -841,12 +693,8 @@ mod tests {
     #[test]
     fn swarm_audit_hardening_regression_suite() {
         use ed25519::*;
-        #[cfg(feature = "ivf")]
-        use ivf::*;
         #[cfg(unix)]
         use wal::*;
-        #[cfg(all(unix, feature = "zonemap"))]
-        use zonemap::*;
 
         // 1. Ed25519 small-order torsion pubkey & R forgery rejection (all 8 Curve25519 torsion encodings)
         let torsion_points: [[u8; 32]; 5] = [
@@ -920,14 +768,7 @@ mod tests {
         });
         assert_eq!(sum.load(std::sync::atomic::Ordering::Relaxed), 136);
 
-        // 6. `dot_i8` panics on mismatched lengths (even in release mode!)
-        #[cfg(feature = "ivf")]
-        {
-            let mismatch = std::panic::catch_unwind(|| dot_i8(&[1i8; 32], &[1i8; 16]));
-            assert!(mismatch.is_err());
-        }
-
-        // 7. `CWSP` `expected_doc_cid` + Plane D footer verification + `CWIV` NaN rejection + `CWAL` zero-filled tail
+        // 6. `CWSP` `expected_doc_cid` + Plane D footer verification + `CWAL` zero-filled tail
         #[cfg(unix)]
         {
             let sp_path = std::env::temp_dir().join("cowrie_swarm_doc_cid.cwsp");
@@ -950,30 +791,6 @@ mod tests {
             assert_eq!(parse_statepage_meta(&sp_raw).unwrap_err(), CowrieError::RootMismatch);
             let _ = std::fs::remove_file(&sp_path);
 
-            // CWIV NaN scale rejected at write AND skipped on tampered disk read
-            #[cfg(feature = "ivf")]
-            {
-                let ivf_p = std::env::temp_dir().join("cowrie_swarm_nan.cwiv");
-                let _ = std::fs::remove_file(&ivf_p);
-                let cents = vec![10i8; 32];
-                let embs = vec![10i8; 32];
-                let bad_m = vec![VecMeta { scale: f32::NAN, conf: 0.9, orig_id: 1, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }];
-                assert_eq!(write_colocated_ivf_shard(&ivf_p, 32, &cents, &[(&embs, &bad_m)]).unwrap_err(), CowrieError::InvalidContract);
-
-                let good_m = vec![VecMeta { scale: 1.0, conf: 0.9, orig_id: 7, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }];
-                write_colocated_ivf_shard(&ivf_p, 32, &cents, &[(&embs, &good_m)]).unwrap();
-                let mut ivf_raw = std::fs::read(&ivf_p).unwrap();
-                let blk_off = u64::from_le_bytes(ivf_raw[24..32].try_into().unwrap()) as usize;
-                let data_off = u64::from_le_bytes(ivf_raw[blk_off..blk_off + 8].try_into().unwrap()) as usize;
-                // Patch scale to NaN on disk and verify search skips it cleanly instead of ranking NaN #1!
-                ivf_raw[data_off + 32..data_off + 36].copy_from_slice(&f32::NAN.to_le_bytes());
-                std::fs::write(&ivf_p, &ivf_raw).unwrap();
-                let rdr = ColocatedIvfReader::open(&ivf_p).unwrap();
-                let (hits, _) = rdr.search_trusted(&vec![10i8; 32], 1, 5, 0.5).unwrap();
-                assert!(hits.is_empty(), "NaN-scaled vector was not filtered out");
-                let _ = std::fs::remove_file(&ivf_p);
-            }
-
             // CWAL zero-filled >= 52 B crash tail recovers cleanly when recover_torn_tail == true
             let wal_p = std::env::temp_dir().join("cowrie_swarm_zero_tail.cwwal");
             let _ = std::fs::remove_file(&wal_p);
@@ -992,20 +809,6 @@ mod tests {
             assert_eq!(w_rec.live_frames(), vec![fr.as_slice()]);
             drop(w_rec);
             let _ = std::fs::remove_file(&wal_p);
-
-            // CWZM reserved header bytes & non-canonical page checks rejected cleanly
-            #[cfg(feature = "zonemap")]
-            {
-                let zm_p = std::env::temp_dir().join("cowrie_swarm_res.cwzm");
-                let _ = std::fs::remove_file(&zm_p);
-                let mut recs = vec![ZonedRecord { primary_key: 1, secondary_val: 1, frame: fr.as_slice() }];
-                write_zoned_shard(&zm_p, &mut recs).unwrap();
-                let mut zm_raw = std::fs::read(&zm_p).unwrap();
-                zm_raw[12] = 0x01; // non-zero reserved header byte
-                std::fs::write(&zm_p, &zm_raw).unwrap();
-                assert_eq!(ZonedShardReader::open(&zm_p).err(), Some(CowrieError::NonCanonicalFlags));
-                let _ = std::fs::remove_file(&zm_p);
-            }
         }
     }
 
@@ -1106,79 +909,6 @@ mod tests {
         let rcid_a_repacked = resolved_frame_cid(&shard_a_repacked, 1).unwrap();
         assert_ne!(rcid_a, rcid_b, "resolved_frame_cid must distinguish different tensor payloads!");
         assert_eq!(rcid_a, rcid_a_repacked, "resolved_frame_cid must survive shard repacking!");
-
-        // 4. LiveIvfStore atomic generation manifest: crash right after manifest commit BEFORE WAL reset
-        //    must NEVER double-count compacted deltas upon reopen!
-        #[cfg(all(unix, feature = "ivf"))]
-        {
-            use ivf::*;
-            use wal::*;
-            let base_p = std::env::temp_dir().join("cowrie_crash_atomic_gen.cwiv");
-            let wal_p = std::env::temp_dir().join("cowrie_crash_atomic_gen.cwwal");
-            let gen_manifest = std::env::temp_dir().join("cowrie_crash_atomic_gen.cwiv.cwgen");
-            let gen1 = std::env::temp_dir().join("cowrie_crash_atomic_gen.cwiv.gen.1.cwiv");
-            let gen2 = std::env::temp_dir().join("cowrie_crash_atomic_gen.cwiv.gen.2.cwiv");
-            for p in [&base_p, &wal_p, &gen_manifest, &gen1, &gen2] {
-                let _ = std::fs::remove_file(p);
-            }
-
-            let dim = 16usize;
-            let mut cents = vec![0i8; 2 * dim];
-            for d in 0..dim {
-                cents[d] = 100;
-                cents[dim + d] = -100;
-            }
-            let e0 = vec![80i8; dim];
-            let m0 = vec![VecMeta { scale: 1.0, conf: 0.9, orig_id: 1, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }];
-            let e1 = vec![-80i8; dim];
-            let m1 = vec![VecMeta { scale: 1.0, conf: 0.9, orig_id: 2, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }];
-            write_colocated_ivf_shard(&base_p, dim as u32, &cents, &[(&e0, &m0), (&e1, &m1)]).unwrap();
-
-            {
-                let mut store = LiveIvfStore::open(&base_p, &wal_p).unwrap();
-                assert_eq!(store.total_vec_count(), 2);
-                store.append_vector(&vec![110i8; dim], VecMeta { scale: 1.0, conf: 0.99, orig_id: 100, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }, true).unwrap();
-                store.append_vector(&vec![115i8; dim], VecMeta { scale: 1.0, conf: 0.99, orig_id: 101, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }, true).unwrap();
-                assert_eq!(store.total_vec_count(), 4);
-                // Simulate power loss AFTER `.cwgen` atomic commit and BEFORE `.cwwal` reset!
-                store.compact_to_cwiv_simulate_crash_before_wal_reset(&base_p).unwrap();
-            }
-
-            // Reopen after crash: WAL STILL contains seq 0 & 1, but `.cwgen` marks applied_wal_seq_exclusive = 2!
-            // Recovery MUST have exact count = 4 (base = 4, delta = 0) and ZERO duplicate hits!
-            {
-                let mut recovered = LiveIvfStore::open(&base_p, &wal_p).unwrap();
-                assert_eq!(recovered.base_vec_count(), 4);
-                assert_eq!(recovered.delta_len(), 0);
-                assert_eq!(recovered.total_vec_count(), 4);
-                let (hits, _) = recovered.search_trusted(&vec![100i8; dim], 2, 10, 0.5).unwrap();
-                assert_eq!(hits.len(), 4);
-                assert_eq!(hits.iter().filter(|h| h.orig_id == 100).count(), 1);
-                assert_eq!(hits.iter().filter(|h| h.orig_id == 101).count(), 1);
-
-                // Append another vector (seq = 2 >= applied_wal_seq_exclusive) and run full compaction!
-                let seq2 = recovered.append_vector(&vec![120i8; dim], VecMeta { scale: 1.0, conf: 0.99, orig_id: 102, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }, true).unwrap();
-                assert_eq!(seq2, 2);
-                assert_eq!(recovered.total_vec_count(), 5);
-                recovered.compact_to_cwiv(&base_p).unwrap();
-                assert_eq!(recovered.base_vec_count(), 5);
-                assert_eq!(recovered.delta_len(), 0);
-                let seq3 = recovered.append_vector(&vec![125i8; dim], VecMeta { scale: 1.0, conf: 0.99, orig_id: 103, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }, true).unwrap();
-                assert_eq!(seq3, 3); // Monotonic WAL seq preserved across compaction reset!
-            }
-
-            // Final reopen verifies monotonic ver=2 WAL + gen 2 manifest -> exact 6 vectors!
-            {
-                let final_store = LiveIvfStore::open(&base_p, &wal_p).unwrap();
-                assert_eq!(final_store.base_vec_count(), 5);
-                assert_eq!(final_store.delta_len(), 1);
-                assert_eq!(final_store.total_vec_count(), 6);
-            }
-
-            for p in [&base_p, &wal_p, &gen_manifest, &gen1, &gen2] {
-                let _ = std::fs::remove_file(p);
-            }
-        }
     }
 
     #[test]
@@ -1306,57 +1036,9 @@ mod tests {
         let f12_zero = unsafe { ffi::cowrie_propagate_authority(AUTH_VERIFIED_TOOL, std::ptr::null(), 0) };
         assert!(!is_tainted(f12_zero), "F12: NULL parent pointer with num_parents=0 should stay clean!");
 
-        // [FORMAL-F10 / F13 / F14] Unix WAL watermark, StatePage HMAC precedence, CWZM zero-slack
+        // [FORMAL-F13 / F15] Unix StatePage HMAC precedence & NULL hmac_key guard
         #[cfg(unix)]
         {
-            #[cfg(feature = "ivf")]
-            {
-                use ivf::*;
-                use wal::*;
-                // F10: LiveIvfStore::open after compaction when WAL was removed initializes at applied_wal_seq_exclusive
-                let base_p = std::env::temp_dir().join("cowrie_f10_watermark.cwiv");
-                let wal_p = std::env::temp_dir().join("cowrie_f10_watermark.cwwal");
-                let gen_m = std::env::temp_dir().join("cowrie_f10_watermark.cwiv.cwgen");
-                let gen1 = std::env::temp_dir().join("cowrie_f10_watermark.cwiv.gen.1.cwiv");
-                for p in [&base_p, &wal_p, &gen_m, &gen1] { let _ = std::fs::remove_file(p); }
-                let dim = 16usize;
-                let cents = vec![50i8; dim];
-                let embs = vec![50i8; dim];
-                let metas = vec![VecMeta { scale: 1.0, conf: 0.9, orig_id: 1, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }];
-                write_colocated_ivf_shard(&base_p, dim as u32, &cents, &[(&embs, &metas)]).unwrap();
-                {
-                    let mut st = LiveIvfStore::open(&base_p, &wal_p).unwrap();
-                    st.append_vector(&embs, VecMeta { scale: 1.0, conf: 0.9, orig_id: 2, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }, true).unwrap();
-                    st.append_vector(&embs, VecMeta { scale: 1.0, conf: 0.9, orig_id: 3, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }, true).unwrap();
-                    st.compact_to_cwiv(&base_p).unwrap();
-                }
-                // Delete WAL to simulate recreated empty WAL after compaction (watermark = 2)
-                let _ = std::fs::remove_file(&wal_p);
-                {
-                    let mut st2 = LiveIvfStore::open(&base_p, &wal_p).unwrap();
-                    let seq_new = st2.append_vector(&embs, VecMeta { scale: 1.0, conf: 0.9, orig_id: 4, auth: AUTH_VERIFIED_TOOL, pad: [0; 3] }, true).unwrap();
-                    assert_eq!(seq_new, 2, "F10: recreated WAL must start at applied_wal_seq_exclusive=2!");
-                }
-                {
-                    let st3 = LiveIvfStore::open(&base_p, &wal_p).unwrap();
-                    assert_eq!(st3.total_vec_count(), 4, "F10: vector appended after WAL recreation was silently dropped!");
-                }
-                for p in [&base_p, &wal_p, &gen_m, &gen1] { let _ = std::fs::remove_file(p); }
-
-                // [FORMAL-F16] LiveIvfStore rejects forward-gap swapped WAL (wal_base_seq > applied_wal_seq_exclusive)
-                let b16 = std::env::temp_dir().join("cowrie_f16_fwdgap.cwiv");
-                let w16 = std::env::temp_dir().join("cowrie_f16_fwdgap.cwwal");
-                let m16 = std::env::temp_dir().join("cowrie_f16_fwdgap.cwiv.cwgen");
-                for p in [&b16, &w16, &m16] { let _ = std::fs::remove_file(p); }
-                write_colocated_ivf_shard(&b16, dim as u32, &cents, &[(&embs, &metas)]).unwrap();
-                // Create a ver=2 WAL starting at base_seq=10 while manifest/base watermark is 0
-                {
-                    let _swapped = WalStore::open_with_base_seq(&w16, 10, false).unwrap();
-                }
-                assert_eq!(LiveIvfStore::open(&b16, &w16).err(), Some(CowrieError::InvalidContract), "F16: forward-gap WAL must fail closed!");
-                for p in [&b16, &w16, &m16] { let _ = std::fs::remove_file(p); }
-            }
-
             // F13: StatePage HMAC-first precedence on tampered hmac_flag=2 under active key
             let sp_f13 = std::env::temp_dir().join("cowrie_f13_hmac_prec.cwsp");
             let _ = std::fs::remove_file(&sp_f13);
@@ -1372,33 +1054,6 @@ mod tests {
                 "F13: tampering hmac_flag under active key must return ERR_AUTH_MAC_MISMATCH first!"
             );
             let _ = std::fs::remove_file(&sp_f13);
-
-            // F14: CWZM rejects non-zero padding in Page 0 [128..16384) and trailing slack bytes
-            #[cfg(feature = "zonemap")]
-            {
-                use zonemap::*;
-                let zm_f14 = std::env::temp_dir().join("cowrie_f14_slack.cwzm");
-                let _ = std::fs::remove_file(&zm_f14);
-                let fr = encode_frame(&Value::Int(7), AUTH_VERIFIED_TOOL, EPI_OBSERVED).unwrap();
-                let mut recs = vec![ZonedRecord { primary_key: 1, secondary_val: 1, frame: fr.as_slice() }];
-                write_zoned_shard(&zm_f14, &mut recs).unwrap();
-                let orig_zm = std::fs::read(&zm_f14).unwrap();
-                let mut bad_pad = orig_zm.clone();
-                bad_pad[500] = 0xAA; // hidden slack byte in Page 0 > 128
-                std::fs::write(&zm_f14, &bad_pad).unwrap();
-                assert_eq!(ZonedShardReader::open(&zm_f14).err(), Some(CowrieError::NonCanonicalFlags));
-                let mut bad_eof = orig_zm.clone();
-                bad_eof.push(0x00); // trailing byte past aligned EOF
-                std::fs::write(&zm_f14, &bad_eof).unwrap();
-                assert_eq!(ZonedShardReader::open(&zm_f14).err(), Some(CowrieError::Truncated));
-
-                // [FORMAL-F17b] CWZM rejects impossible record_count < page_count
-                let mut bad_rc = orig_zm.clone();
-                bad_rc[16..24].copy_from_slice(&0u64.to_le_bytes()); // page_count=1, record_count=0
-                std::fs::write(&zm_f14, &bad_rc).unwrap();
-                assert_eq!(ZonedShardReader::open(&zm_f14).err(), Some(CowrieError::InvalidContract));
-                let _ = std::fs::remove_file(&zm_f14);
-            }
 
             // [FORMAL-F15] cowrie_statepage_verify_bytes(NULL hmac_key, hmac_len > 0) MUST fail closed!
             let sp_f15 = std::env::temp_dir().join("cowrie_f15_null_hmac.cwsp");
@@ -1422,7 +1077,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_3_security_edges_cap_v2_durable_nonce_stateless_and_fail_closed_pins() {
+    fn v1_3_security_edges_cap_v2_durable_nonce_and_fail_closed_pins() {
         use ed25519::*;
         use std::ffi::CString;
 
@@ -1525,55 +1180,7 @@ mod tests {
             let _ = std::fs::remove_file(&npath);
         }
 
-        // 4. StatelessChallengeVerifier makes replay impossible by construction (zero replay history)
-        let mut scv = StatelessChallengeVerifier::new([0x77u8; 32]);
-        let chal = scv
-            .issue_challenge("run_shell", &h1, "https://api.internal", "sess-stateless", now, 60)
-            .unwrap();
-        let chal_tok = CapabilityTokenV2::sign(
-            &seed,
-            cid,
-            ToolAction::ShellExec,
-            "run_shell",
-            h1,
-            "https://api.internal",
-            "sess-stateless",
-            chal.issued_at_unix_secs,
-            chal.expiry_unix_secs,
-            chal.nonce,
-        )
-        .unwrap();
-        assert!(scv
-            .verify_and_consume(
-                &chal_tok,
-                &pk,
-                &cid,
-                ToolAction::ShellExec,
-                "run_shell",
-                &h1,
-                "https://api.internal",
-                "sess-stateless",
-                now + 2,
-                300,
-            )
-            .is_ok());
-        // Replay MUST fail immediately because the single-use challenge was burned & epoch rotated
-        assert!(scv
-            .verify_and_consume(
-                &chal_tok,
-                &pk,
-                &cid,
-                ToolAction::ShellExec,
-                "run_shell",
-                &h1,
-                "https://api.internal",
-                "sess-stateless",
-                now + 3,
-                300,
-            )
-            .is_err());
-
-        // 5. Fail-closed C-ABI StatePage pins & verify_hash=0 rejection
+        // 4. Fail-closed C-ABI StatePage pins & verify_hash=0 rejection
         #[cfg(unix)]
         {
             let sp = std::env::temp_dir().join("cowrie_v13_failclosed_pins.cwsp");
@@ -1741,56 +1348,6 @@ mod tests {
             assert_eq!(parse_statepage_meta(&sp_bad_start).unwrap_err(), CowrieError::BadMagic);
             assert_eq!(verify_statepage_bytes(&sp_bad_start, None, true).unwrap_err(), CowrieError::BadMagic);
         }
-    }
-
-    #[cfg(all(unix, feature = "ivf"))]
-    #[test]
-    fn finding_04_cwiv_rejects_non_zero_alignment_slack() {
-        let p = std::env::temp_dir().join("cowrie_find04_cwiv.cwiv");
-        let _ = std::fs::remove_file(&p);
-        let centroids: Vec<i8> = vec![10, 20, 30, 40, 10, 20, 30, 40, -10, -20, -30, -40, -10, -20, -30, -40];
-        let c0_embs: Vec<i8> = vec![12, 18, 31, 39, 11, 19, 29, 41];
-        let c0_meta = vec![ivf::VecMeta {
-            scale: 0.5,
-            conf: 0.95,
-            orig_id: 1001,
-            auth: AUTH_VERIFIED_TOOL,
-            pad: [0; 3],
-        }];
-        let c1_embs: Vec<i8> = vec![-11, -19, -29, -41, -12, -18, -31, -39];
-        let c1_meta = vec![ivf::VecMeta {
-            scale: 0.5,
-            conf: 0.90,
-            orig_id: 2001,
-            auth: AUTH_VERIFIED_TOOL,
-            pad: [0; 3],
-        }];
-        let clusters: Vec<(&[i8], &[ivf::VecMeta])> = vec![
-            (c0_embs.as_slice(), c0_meta.as_slice()),
-            (c1_embs.as_slice(), c1_meta.as_slice()),
-        ];
-        ivf::write_colocated_ivf_shard(&p, 8, &centroids, &clusters).unwrap();
-
-        let valid = std::fs::read(&p).unwrap();
-        let rdr = ivf::ColocatedIvfReader::open(&p).unwrap();
-        let q = vec![1i8; 8];
-        assert!(rdr.search_trusted(&q, 2, 4, 0.0).is_ok());
-
-        // Flip 1 byte in each slack region: hdr [32], cent [16384+16], toc [32768+48], cluster0 [49152+24], cluster1 [65536+24]
-        let slack_offsets = [32usize, 16384 + 16, 32768 + 48, 49152 + 24, 65536 + 24];
-        for (idx, off) in slack_offsets.iter().enumerate() {
-            let mut mutated = valid.clone();
-            mutated[*off] ^= 0x01;
-            let mp = std::env::temp_dir().join(format!("cowrie_find04_cwiv_mut_{}.cwiv", idx));
-            std::fs::write(&mp, &mutated).unwrap();
-            let err = match ivf::ColocatedIvfReader::open(&mp) {
-                Err(e) => e,
-                Ok(r) => r.search_trusted(&q, 2, 4, 0.0).unwrap_err(),
-            };
-            let _ = std::fs::remove_file(&mp);
-            assert_eq!(err, CowrieError::NonZeroPad, "slack offset {} must fail with NonZeroPad", off);
-        }
-        let _ = std::fs::remove_file(&p);
     }
 
     #[cfg(unix)]
@@ -2214,5 +1771,680 @@ mod tests {
         };
         assert_ne!(rc, 0);
         assert!(out.data.is_null() && out.len == 0 && out.cap == 0, "N3: out_json must be zeroed on error");
+    }
+
+    #[test]
+    fn phase2_core_wire_storage_nonce_and_ffi_regressions() {
+        use ed25519::*;
+        use std::ffi::CString;
+
+        // 1. checked_tensor_min_bytes permutation symmetry ([0, u64::MAX, 2] == [u64::MAX, 2, 0] -> AllocLimit; [0, 512] -> Ok(0))
+        assert_eq!(checked_tensor_min_bytes(DTYPE_F32, &[0, u64::MAX, 2]).unwrap_err(), CowrieError::AllocLimit);
+        assert_eq!(checked_tensor_min_bytes(DTYPE_F32, &[u64::MAX, 2, 0]).unwrap_err(), CowrieError::AllocLimit);
+        assert_eq!(checked_tensor_min_bytes(DTYPE_F32, &[0, 512]).unwrap(), 0);
+        assert_eq!(checked_tensor_min_bytes(DTYPE_F32, &[512, 0]).unwrap(), 0);
+
+        // 2. Nested $map zero-copy unwrap roundtrip (outer $map escapes literal "$map" key; inner $map escapes "$bytes")
+        let nested_map = r#"{"$map":{"$map":{"$map":{"$bytes":"not-hex","k":42}}}}"#;
+        let parsed = parse_json_to_value(nested_map).unwrap();
+        let re_json = value_to_compact_json(&parsed);
+        assert_eq!(parse_json_to_value(&re_json).unwrap(), parsed);
+
+        // 3. CWRF plane_c_off zero-page bloating & FLAG_RESERVED_LEGACY_BIT1 rejected in verify_shard_and_localize
+        let f0 = encode_frame(&Value::Str("canon".into()), AUTH_VERIFIED_TOOL, EPI_OBSERVED).unwrap();
+        let shard = build_shard_16kb(&[&f0], &[], 0);
+        assert!(verify_shard_and_localize(&shard).unwrap().ok);
+
+        // Flipping legacy reserved bit 1 (0x0002) must fail closed in verify_shard_and_localize
+        let mut bad_flag = shard.clone();
+        bad_flag[6..8].copy_from_slice(&FLAG_RESERVED_LEGACY_BIT1.to_le_bytes());
+        assert_eq!(verify_shard_and_localize(&bad_flag).unwrap_err(), CowrieError::InvalidContract);
+
+        // Inserting an extra 16 KB zero page between Plane A and Plane C must fail closed
+        let mut bloated = Vec::with_capacity(shard.len() + PAGE_ALIGN);
+        bloated.extend_from_slice(&shard[..PAGE_ALIGN]);
+        bloated.resize(bloated.len() + PAGE_ALIGN, 0u8);
+        bloated.extend_from_slice(&shard[PAGE_ALIGN..]);
+        let new_pc = (2 * PAGE_ALIGN) as u64;
+        bloated[32..40].copy_from_slice(&new_pc.to_le_bytes());
+        bloated[48..56].copy_from_slice(&new_pc.to_le_bytes());
+        let blen = bloated.len();
+        bloated[blen - 12..blen - 4].copy_from_slice(&new_pc.to_le_bytes());
+        assert_eq!(verify_shard_and_localize(&bloated).unwrap_err(), CowrieError::InvalidContract);
+
+        // 4. CWSP Page-0 structural/hash tampering caught by verify_shard_and_localize (while signed raw_sp w/ no env key still passes!)
+        #[cfg(unix)]
+        {
+            let tmp_root = std::env::temp_dir();
+            let sp_path = tmp_root.join(format!("cowrie_p2_cwsp_{}.cowrie", std::process::id()));
+            let _ = std::fs::remove_file(&sp_path);
+            let m_sha = sha256_hex(b"model-p2");
+            let d_cid = sha256_hex(b"doc-p2");
+            save_statepage_atomic_ext(&sp_path, &m_sha, &d_cid, "llama.cpp", 1, 1024, 1, 2, &[0x5Au8; 256], Some(b"k-p2")).unwrap();
+            let raw_sp = std::fs::read(&sp_path).unwrap();
+            assert!(verify_shard_and_localize(&raw_sp).unwrap().ok);
+
+            // Corrupt CWSP magic in Page 0 -> BadMagic
+            let mut bad_magic = raw_sp.clone();
+            bad_magic[64] = b'X';
+            assert_eq!(verify_shard_and_localize(&bad_magic).unwrap_err(), CowrieError::BadMagic);
+
+            // Corrupt state_sha in Page 0 -> RootMismatch
+            let mut bad_sha = raw_sp.clone();
+            bad_sha[224] = if bad_sha[224] == b'0' { b'1' } else { b'0' };
+            assert_eq!(verify_shard_and_localize(&bad_sha).unwrap_err(), CowrieError::RootMismatch);
+
+            // Downgrade hash_mode to 0 (HASH_MODE_FLAT_SHA256) + forge Page-0 state_sha -> RootMismatch,
+            // while a matching flat-SHA256 state_sha verifies cleanly (and 1-char tamper still fails).
+            let mut flat_forged = raw_sp.clone();
+            flat_forged[74] = HASH_MODE_FLAT_SHA256;
+            flat_forged[75] = 0;
+            flat_forged[308..340].fill(0);
+            flat_forged[224..288].copy_from_slice(&[b'a'; 64]);
+            assert_eq!(verify_shard_and_localize(&flat_forged).unwrap_err(), CowrieError::RootMismatch);
+            let mut flat_valid = flat_forged.clone();
+            let flat_hex = sha256_hex(&[0x5Au8; 256]);
+            flat_valid[224..288].copy_from_slice(flat_hex.as_bytes());
+            assert!(verify_shard_and_localize(&flat_valid).unwrap().ok);
+            flat_valid[224] = if flat_valid[224] == b'0' { b'1' } else { b'0' };
+            assert_eq!(verify_shard_and_localize(&flat_valid).unwrap_err(), CowrieError::RootMismatch);
+
+            // Corrupt flags = 3 (FLAG_STATEPAGE | FLAG_RESERVED_LEGACY_BIT1) -> InvalidContract
+            let mut bad_f3 = raw_sp.clone();
+            bad_f3[6..8].copy_from_slice(&(FLAG_STATEPAGE | FLAG_RESERVED_LEGACY_BIT1).to_le_bytes());
+            assert_eq!(verify_shard_and_localize(&bad_f3).unwrap_err(), CowrieError::InvalidContract);
+
+            // 5. >16 MiB strided fingerprint path + O_NOFOLLOW symlink rejection
+            let big_m = tmp_root.join(format!("cowrie_p2_big17m_{}.bin", std::process::id()));
+            let big_link = tmp_root.join(format!("cowrie_p2_big17m_{}.link", std::process::id()));
+            let _ = std::fs::remove_file(&big_m);
+            let _ = std::fs::remove_file(&big_link);
+            let mut buf17 = vec![0x33u8; 17 * 1024 * 1024];
+            std::fs::write(&big_m, &buf17).unwrap();
+            std::os::unix::fs::symlink(&big_m, &big_link).unwrap();
+            assert_eq!(fingerprint_model_file(&big_link).unwrap_err(), CowrieError::IoError);
+            let fp1 = fingerprint_model_file(&big_m).unwrap();
+            let span = (buf17.len() - 65536) as u64;
+            let stride32_off = (((span as u128) * 32) / 63) as usize + 123;
+            buf17[stride32_off] ^= 0xFF;
+            std::fs::write(&big_m, &buf17).unwrap();
+            let fp2 = fingerprint_model_file(&big_m).unwrap();
+            assert_ne!(fp1, fp2);
+            let _ = std::fs::remove_file(&big_m);
+            let _ = std::fs::remove_file(&big_link);
+
+            // 6. NonceLedger multi-handle simultaneous open (no deadlock!), cross-handle tail sync, & compaction reload
+            let npath = tmp_root.join(format!("cowrie_p2_nonce_{}.cwnl", std::process::id()));
+            let _ = std::fs::remove_file(&npath);
+            let now = 1_800_000_000u64;
+            let mut nl_a = NonceLedger::open_durable_at(&npath, now).unwrap();
+            let mut nl_b = NonceLedger::open_durable_at(&npath, now).unwrap();
+            let n1 = [0x11u8; 16];
+            let n2 = [0x22u8; 16];
+            let n3 = [0x33u8; 16];
+            let n_exp = [0x44u8; 16];
+            nl_a.consume_at(n1, now + 300, now).unwrap();
+            // Handle B must observe n1 via tail sync and reject replay!
+            assert_eq!(nl_b.consume_at(n1, now + 300, now).unwrap_err(), CowrieError::AuthMacMismatch);
+            // Handle B consumes n2 and an already-expired n_exp; Handle A compacts (renaming inode)
+            nl_b.consume_at(n2, now + 300, now).unwrap();
+            nl_b.consume_at(n_exp, now - 100, now).unwrap();
+            let pruned = nl_a.compact_durable(now).unwrap();
+            assert_eq!(pruned, 1);
+            // Handle B detects replaced inode, reloads, still rejects n1/n2, and cleanly appends n3!
+            assert_eq!(nl_b.consume_at(n1, now + 300, now).unwrap_err(), CowrieError::AuthMacMismatch);
+            nl_b.consume_at(n3, now + 300, now).unwrap();
+            assert_eq!(nl_a.consume_at(n3, now + 300, now).unwrap_err(), CowrieError::AuthMacMismatch);
+            let _ = std::fs::remove_file(&npath);
+
+            // 7. FFI: expected_kv_quant = -2 fails closed; overlap CID safe; huge len fails closed
+            let c_sp = CString::new(sp_path.to_str().unwrap()).unwrap();
+            let c_m = CString::new(m_sha.as_str()).unwrap();
+            let c_d = CString::new(d_cid.as_str()).unwrap();
+            let c_rt = CString::new("llama.cpp").unwrap();
+
+            let mut out_h: *mut ffi::CowrieStatePageHandle = std::ptr::null_mut();
+            let rc_bad_kvq = unsafe {
+                ffi::cowrie_statepage_open_strict(c_sp.as_ptr(), c_m.as_ptr(), c_d.as_ptr(), c_rt.as_ptr(), -2, -1, 1, &mut out_h)
+            };
+            assert_eq!(rc_bad_kvq, CowrieError::InvalidContract.code());
+            assert!(out_h.is_null());
+
+            let rc_probe_bad_ssm = unsafe {
+                ffi::cowrie_statepage_probe_header(c_sp.as_ptr(), c_m.as_ptr(), c_d.as_ptr(), c_rt.as_ptr(), -1, -2, std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            assert_eq!(rc_probe_bad_ssm, CowrieError::InvalidContract.code());
+
+            let _ = std::fs::remove_file(&sp_path);
+
+            // 7b. WalStore flock + inode verification prevents split-brain across atomic rename()!
+            let w_path = tmp_root.join(format!("cowrie_p2_wal_race_{}.cwwal", std::process::id()));
+            let w_repl = tmp_root.join(format!("cowrie_p2_wal_repl_{}.cwwal", std::process::id()));
+            let _ = std::fs::remove_file(&w_path);
+            let _ = std::fs::remove_file(&w_repl);
+            let mut w1 = wal::WalStore::open(&w_path, true).unwrap();
+            let f_old = encode_frame(&Value::Str("old-inode".into()), AUTH_VERIFIED_TOOL, EPI_OBSERVED).unwrap();
+            w1.append_frame(&f_old, true).unwrap();
+
+            // Spawn waiter thread that blocks in flock() on old inode while main replaces w_path via rename()
+            let w_path_bg = w_path.clone();
+            let waiter = std::thread::spawn(move || wal::WalStore::open(&w_path_bg, true).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            // Replace w_path with a fresh ver=2 WAL starting at base_seq = 50, then drop w1 (unblocking waiter)
+            {
+                let mut w_new = wal::WalStore::open_with_base_seq(&w_repl, 50, false).unwrap();
+                let f_new = encode_frame(&Value::Str("new-inode".into()), AUTH_VERIFIED_TOOL, EPI_OBSERVED).unwrap();
+                w_new.append_frame(&f_new, true).unwrap();
+                std::fs::rename(&w_repl, &w_path).unwrap();
+                drop(w_new);
+            }
+            drop(w1);
+
+            let w_joined = waiter.join().unwrap();
+            assert_eq!(w_joined.next_seq(), 51, "waiter must re-open replacement inode, not orphan old inode");
+            drop(w_joined);
+            let _ = std::fs::remove_file(&w_path);
+        }
+
+        // 8. FFI cowrie_frame_verify overlap (out_auth/out_epi pointing into input slice) preserves exact CID
+        let mut frame_copy = f0.clone();
+        let expected_cid = content_address(&f0);
+        let mut got_cid = [0u8; 34];
+        let rc_ov = unsafe {
+            let p = frame_copy.as_mut_ptr();
+            ffi::cowrie_frame_verify(p, frame_copy.len(), p, p.add(1), got_cid.as_mut_ptr())
+        };
+        assert_eq!(rc_ov, 0);
+        assert_eq!(got_cid, expected_cid);
+
+        // 9. FFI oversized length (> isize::MAX) rejected with ERR_ALLOC_LIMIT without UB
+        let rc_huge = unsafe {
+            ffi::cowrie_frame_verify(f0.as_ptr(), usize::MAX, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_eq!(rc_huge, CowrieError::AllocLimit.code());
+    }
+
+    // =========================================================================
+    // COWRIE v2 OMEN-MINSKY THREE-LIFETIME SEAM UNIT TESTS
+    // =========================================================================
+
+    #[test]
+    fn v2_frame_taint_scope_two_level_quarantine_and_c_abi() {
+        use ed25519::{compute_session_taint_root, TAINT_SET_CID_PREFIX};
+
+        let f_a = encode_frame(&Value::Str("untrusted-a".into()), AUTH_UNTRUSTED_EXT, EPI_OBSERVED).unwrap();
+        let f_b = encode_frame(&Value::Str("untrusted-b".into()), AUTH_UNTRUSTED_EXT, EPI_OBSERVED).unwrap();
+        let f_p = encode_frame(&Value::Str("parent-taint".into()), AUTH_UNTRUSTED_EXT, EPI_OBSERVED).unwrap();
+        let cid_a = content_address(&f_a);
+        let cid_b = content_address(&f_b);
+        let cid_p = content_address(&f_p);
+
+        // 1. Rust API: root frame invariants
+        let mut scope = FrameTaintScope::new();
+        assert_eq!(scope.depth(), 1);
+        assert!(!scope.is_tainted());
+        assert_eq!(scope.history_len(), 0);
+        assert_eq!(scope.pop(true, true, true, true, true).unwrap_err(), CowrieError::InvalidContract);
+        assert_eq!(scope.commit().unwrap_err(), CowrieError::InvalidContract);
+
+        // 2. Level 1 Attention Quarantine: drops child live taint, preserves monotonic history
+        assert_eq!(scope.push().unwrap(), 2);
+        scope.record_cid(cid_a);
+        assert!(scope.is_tainted());
+        assert_eq!(scope.history_len(), 1);
+        let v1 = scope.pop(true, true, true, false, false).unwrap();
+        assert_eq!(v1, QuarantineVerdict::Level1Attention);
+        assert!(!scope.is_tainted(), "Level 1 quarantine must drop child live taint");
+        assert_eq!(scope.history_len(), 1, "history_cids must NEVER shrink after quarantine pop");
+
+        // 3. Level 2 Non-Interference Quarantine: drops child live taint, monotonic history grows
+        assert_eq!(scope.push().unwrap(), 2);
+        scope.record_cid(cid_b);
+        let v2 = scope.pop(true, true, true, true, true).unwrap();
+        assert_eq!(v2, QuarantineVerdict::Level2NonInterference);
+        assert!(!scope.is_tainted());
+        assert_eq!(scope.history_len(), 2);
+
+        // 4. Leaky register / non-empty capsule / world write -> Propagated (0), parent tainted!
+        for &(cap, regs, world) in &[(false, true, true), (true, false, true), (true, true, false)] {
+            let mut s = FrameTaintScope::new();
+            s.push().unwrap();
+            s.record_cid(cid_a);
+            let v = s.pop(cap, regs, world, true, true).unwrap();
+            assert_eq!(v, QuarantineVerdict::Propagated);
+            assert!(s.is_tainted(), "non-quarantined pop must union taint into parent");
+            let (r32, rcid) = s.live_root();
+            assert_eq!(r32, compute_session_taint_root(&[cid_a]));
+            assert_eq!(&rcid[..2], &TAINT_SET_CID_PREFIX);
+            assert_eq!(&rcid[2..], &r32);
+        }
+
+        // 5. Commit unconditionally unions child taint into parent; nested quarantined pop preserves parent taint
+        scope.record_cid(cid_p);
+        assert!(scope.is_tainted());
+        scope.push().unwrap();
+        scope.record_cid(cid_a);
+        assert_eq!(scope.pop(true, true, true, true, true).unwrap(), QuarantineVerdict::Level2NonInterference);
+        // Parent still holds ONLY cid_p (cid_a dropped from live set, retained in history)
+        assert_eq!(scope.live_cids(), vec![cid_p]);
+        assert_eq!(scope.history_len(), 3);
+        scope.push().unwrap();
+        scope.record_cid(cid_b);
+        scope.commit().unwrap();
+        let (live32, _) = scope.live_root();
+        assert_eq!(live32, compute_session_taint_root(&[cid_p, cid_b]));
+
+        // 6. C-ABI roundtrip & NULL fail-closed checks
+        unsafe {
+            assert_eq!(ffi::cowrie_frame_taint_is_tainted(std::ptr::null()), 1);
+            assert_eq!(ffi::cowrie_frame_taint_push(std::ptr::null_mut()), CowrieError::InvalidContract.code());
+            assert_eq!(ffi::cowrie_frame_taint_history_len(std::ptr::null()), 0);
+
+            let h = ffi::cowrie_frame_taint_new();
+            assert!(!h.is_null());
+            assert_eq!(ffi::cowrie_frame_taint_is_tainted(h), 0);
+            assert_eq!(ffi::cowrie_frame_taint_push(h), 0);
+            assert_eq!(ffi::cowrie_frame_taint_record_cid(h, cid_a.as_ptr()), 0);
+            assert_eq!(ffi::cowrie_frame_taint_is_tainted(h), 1);
+            let mut verdict: u8 = 99;
+            assert_eq!(ffi::cowrie_frame_taint_pop(h, 1, 1, 1, 1, 1, &mut verdict), 0);
+            assert_eq!(verdict, QUARANTINE_LEVEL2_NON_INTERFERENCE);
+            assert_eq!(ffi::cowrie_frame_taint_is_tainted(h), 0);
+            assert_eq!(ffi::cowrie_frame_taint_history_len(h), 1);
+
+            assert_eq!(ffi::cowrie_frame_taint_push(h), 0);
+            assert_eq!(ffi::cowrie_frame_taint_record_cid(h, cid_b.as_ptr()), 0);
+            assert_eq!(ffi::cowrie_frame_taint_commit(h), 0);
+            assert_eq!(ffi::cowrie_frame_taint_is_tainted(h), 1);
+            let mut r32 = [0u8; 32];
+            let mut rcid = [0u8; 34];
+            assert_eq!(ffi::cowrie_frame_taint_live_root(h, r32.as_mut_ptr(), rcid.as_mut_ptr()), 0);
+            assert_eq!(r32, compute_session_taint_root(&[cid_b]));
+            assert_eq!(&rcid[..2], &TAINT_SET_CID_PREFIX);
+            assert_eq!(&rcid[2..], &r32);
+            ffi::cowrie_frame_taint_free(h);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_cwsp_v2_hibernation_hmac_and_c_abi_roundtrip() {
+        use std::ffi::CString;
+
+        let tmp = std::env::temp_dir();
+        let sp_v2 = tmp.join(format!("cowrie_v2_cwsp_{}.cowrie", std::process::id()));
+        let sp_v2_hmac = tmp.join(format!("cowrie_v2_cwsp_hmac_{}.cowrie", std::process::id()));
+        let sp_v1 = tmp.join(format!("cowrie_v2_cwsp_v1compat_{}.cowrie", std::process::id()));
+        for p in [&sp_v2, &sp_v2_hmac, &sp_v1] {
+            let _ = std::fs::remove_file(p);
+        }
+
+        let msha = sha256_hex(b"Gemma-4-26B-A4B-BF16");
+        let dcid = sha256_hex(b"minsky-slot-42");
+        let taint_root = sha256(b"COWRIE_TAINT_SET_V1\0sample");
+        let payload: Vec<u8> = (0..32773).map(|i| ((i * 53) & 0xFF) as u8).collect();
+        let geom = CWSP_GEOM_FOLD_GLOBAL_KV | CWSP_GEOM_SWA_RING | CWSP_GEOM_HAS_TAINT_ROOT;
+
+        // 1. Reject invalid swa_kv_cap_tokens (non-multiple-of-64 or overflow) & invalid geom_flags & missing taint_root
+        assert_eq!(
+            save_statepage_v2_atomic(&sp_v2, &msha, &dcid, "eureka-minsky", 8192, KV_QUANT_BF16, SSM_DTYPE_NONE_PURE_ATTN, geom, 18, 65, Some(taint_root), &payload, None, false).unwrap_err(),
+            CowrieError::InvalidContract
+        );
+        assert_eq!(
+            save_statepage_v2_atomic(&sp_v2, &msha, &dcid, "eureka-minsky", 8192, KV_QUANT_BF16, SSM_DTYPE_NONE_PURE_ATTN, geom, 18, 65536 * 64, Some(taint_root), &payload, None, false).unwrap_err(),
+            CowrieError::InvalidContract
+        );
+        assert_eq!(
+            save_statepage_v2_atomic(&sp_v2, &msha, &dcid, "eureka-minsky", 8192, KV_QUANT_BF16, SSM_DTYPE_NONE_PURE_ATTN, 0x0008, 18, 4096, None, &payload, None, false).unwrap_err(),
+            CowrieError::NonCanonicalFlags
+        );
+        assert_eq!(
+            save_statepage_v2_atomic(&sp_v2, &msha, &dcid, "eureka-minsky", 8192, KV_QUANT_BF16, SSM_DTYPE_NONE_PURE_ATTN, CWSP_GEOM_HAS_TAINT_ROOT, 18, 4096, None, &payload, None, false).unwrap_err(),
+            CowrieError::InvalidContract
+        );
+
+        // 2. C-ABI save_v2 + open_strict + meta_v2 + probe_header + verify_shard_and_localize
+        let c_p = CString::new(sp_v2.to_str().unwrap()).unwrap();
+        let c_m = CString::new(msha.as_str()).unwrap();
+        let c_d = CString::new(dcid.as_str()).unwrap();
+        let c_rt = CString::new("eureka-minsky").unwrap();
+        unsafe {
+            assert_eq!(
+                ffi::cowrie_statepage_save_v2(
+                    c_p.as_ptr(),
+                    c_m.as_ptr(),
+                    c_d.as_ptr(),
+                    c_rt.as_ptr(),
+                    16384,
+                    KV_QUANT_BF16,
+                    SSM_DTYPE_HYBRID_Q8,
+                    geom,
+                    18,
+                    4096,
+                    taint_root.as_ptr(),
+                    payload.as_ptr(),
+                    payload.len(),
+                    0,
+                ),
+                0
+            );
+            let mut h: *mut ffi::CowrieStatePageHandle = std::ptr::null_mut();
+            assert_eq!(
+                ffi::cowrie_statepage_open_strict(
+                    c_p.as_ptr(),
+                    c_m.as_ptr(),
+                    c_d.as_ptr(),
+                    c_rt.as_ptr(),
+                    KV_QUANT_BF16 as i32,
+                    SSM_DTYPE_HYBRID_Q8 as i32,
+                    1,
+                    &mut h,
+                ),
+                0
+            );
+            assert!(!h.is_null());
+            let mut lv: u16 = 0;
+            let mut gf: u16 = 0;
+            let mut shared: u8 = 0;
+            let mut swa: u32 = 0;
+            let mut has_tr: u8 = 0;
+            let mut got_tr = [0u8; 32];
+            assert_eq!(
+                ffi::cowrie_statepage_meta_v2(
+                    h as *const std::os::raw::c_void,
+                    &mut lv,
+                    &mut gf,
+                    &mut shared,
+                    &mut swa,
+                    &mut has_tr,
+                    got_tr.as_mut_ptr(),
+                ),
+                0
+            );
+            assert_eq!(lv, 2);
+            assert_eq!(gf, geom);
+            assert_eq!(shared, 18);
+            assert_eq!(swa, 4096);
+            assert_eq!(has_tr, 1);
+            assert_eq!(got_tr, taint_root);
+            ffi::cowrie_statepage_close(h);
+        }
+
+        let probed = probe_statepage_header_strict(
+            &sp_v2,
+            Some(&msha),
+            Some(&dcid),
+            Some("eureka-minsky"),
+            Some(KV_QUANT_BF16),
+            Some(SSM_DTYPE_HYBRID_Q8),
+            None,
+        )
+        .unwrap();
+        assert_eq!(probed.layout_ver, 2);
+        assert_eq!(probed.swa_kv_cap_tokens, 4096);
+        assert_eq!(probed.taint_root, taint_root);
+
+        // Verify CWRF structural integrity + padding traps + v2->v1 downgrade trap
+        let raw_v2 = std::fs::read(&sp_v2).unwrap();
+        assert!(verify_shard_and_localize(&raw_v2).unwrap().ok);
+        assert_eq!(u64::from_le_bytes(raw_v2[24..32].try_into().unwrap()), 308);
+
+        let mut bad_pad_372 = raw_v2.clone();
+        bad_pad_372[372] = 0x01;
+        assert_eq!(parse_statepage_meta(&bad_pad_372).unwrap_err(), CowrieError::NonZeroPad);
+
+        let mut bad_b79 = raw_v2.clone();
+        bad_b79[79] = 0x01;
+        assert_eq!(parse_statepage_meta(&bad_b79).unwrap_err(), CowrieError::NonCanonicalFlags);
+
+        let mut bad_clear_has_tr = raw_v2.clone();
+        let gf_no_tr = CWSP_GEOM_FOLD_GLOBAL_KV | CWSP_GEOM_SWA_RING;
+        bad_clear_has_tr[76..78].copy_from_slice(&gf_no_tr.to_le_bytes());
+        assert_eq!(parse_statepage_meta(&bad_clear_has_tr).unwrap_err(), CowrieError::NonZeroPad);
+
+        // Attempting v2->v1 downgrade by rewriting plane_a_len to 276 fails closed!
+        let mut downgrade = raw_v2.clone();
+        downgrade[24..32].copy_from_slice(&276u64.to_le_bytes());
+        assert!(matches!(
+            parse_statepage_meta(&downgrade).unwrap_err(),
+            CowrieError::NonCanonicalFlags | CowrieError::NonZeroPad
+        ));
+
+        // 3. CWSP v2 HMAC covers [0..340) (including taint_root at [308..340)) stored at [340..372)
+        let key = b"cwsp-v2-hmac-key-32-bytes-secret";
+        save_statepage_v2_atomic(
+            &sp_v2_hmac,
+            &msha,
+            &dcid,
+            "eureka-minsky",
+            4096,
+            KV_QUANT_Q8_0,
+            SSM_DTYPE_Q8_0_SPLIT,
+            geom,
+            8,
+            2048,
+            Some(taint_root),
+            &payload,
+            Some(key),
+            false,
+        )
+        .unwrap();
+        let mp_hmac = MappedStatePage::open_verified_strict(
+            &sp_v2_hmac,
+            Some(&msha),
+            Some(&dcid),
+            Some("eureka-minsky"),
+            Some(KV_QUANT_Q8_0),
+            Some(SSM_DTYPE_Q8_0_SPLIT),
+            Some(key),
+            true,
+        )
+        .unwrap();
+        assert!(mp_hmac.meta.hmac_present);
+        assert_eq!(mp_hmac.meta.taint_root, taint_root);
+        drop(mp_hmac);
+
+        let mut raw_hmac = std::fs::read(&sp_v2_hmac).unwrap();
+        raw_hmac[320] ^= 0x01; // flip 1 bit inside taint_root_32 -> AuthMacMismatch!
+        assert_eq!(
+            parse_statepage_meta_with_hmac(&raw_hmac, Some(key)).unwrap_err(),
+            CowrieError::AuthMacMismatch
+        );
+
+        // 4. v1 backward compatibility with meta_v2 zero defaults
+        save_statepage_atomic_ext(&sp_v1, &msha, &dcid, "llama.cpp", 1, 512, KV_QUANT_FP16, SSM_DTYPE_FP16, &payload, None).unwrap();
+        let c_v1 = CString::new(sp_v1.to_str().unwrap()).unwrap();
+        let c_llama = CString::new("llama.cpp").unwrap();
+        unsafe {
+            let mut h1: *mut ffi::CowrieStatePageHandle = std::ptr::null_mut();
+            assert_eq!(
+                ffi::cowrie_statepage_open_strict(c_v1.as_ptr(), c_m.as_ptr(), c_d.as_ptr(), c_llama.as_ptr(), -1, -1, 1, &mut h1),
+                0
+            );
+            let mut lv: u16 = 99;
+            let mut gf: u16 = 99;
+            let mut has_tr: u8 = 99;
+            assert_eq!(
+                ffi::cowrie_statepage_meta_v2(
+                    h1 as *const std::os::raw::c_void,
+                    &mut lv,
+                    &mut gf,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut has_tr,
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            assert_eq!(lv, 1);
+            assert_eq!(gf, 0);
+            assert_eq!(has_tr, 0);
+            ffi::cowrie_statepage_close(h1);
+        }
+
+        for p in [&sp_v2, &sp_v2_hmac, &sp_v1] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_nonce_ledger_c_abi_full_model_sha_and_adapter_pack_cwrf() {
+        use std::ffi::CString;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir();
+        let pid = std::process::id();
+
+        // 1. CWNL0002 NonceLedger C-ABI: consume, replay refusal, persistence across reopen, expiry prune
+        let nl_path = tmp.join(format!("cowrie_v2_nl_cabi_{}.cwnl", pid));
+        let _ = std::fs::remove_file(&nl_path);
+        let c_nl = CString::new(nl_path.to_str().unwrap()).unwrap();
+        let n1 = [0xABu8; 16];
+        let n_zero = [0u8; 16];
+        let now = 1_900_000_000u64;
+        unsafe {
+            let mut h: *mut std::os::raw::c_void = std::ptr::null_mut();
+            assert_eq!(ffi::cowrie_nonce_ledger_open(c_nl.as_ptr(), now, &mut h), 0);
+            assert!(!h.is_null());
+            assert_eq!(ffi::cowrie_nonce_ledger_consume(h, n1.as_ptr(), now + 120, now), 0);
+            assert_eq!(
+                ffi::cowrie_nonce_ledger_consume(h, n1.as_ptr(), now + 120, now + 1),
+                CowrieError::AuthMacMismatch.code()
+            );
+            assert_eq!(
+                ffi::cowrie_nonce_ledger_consume(h, n_zero.as_ptr(), now + 120, now + 1),
+                CowrieError::AuthMacMismatch.code()
+            );
+            ffi::cowrie_nonce_ledger_close(h);
+
+            // Reopen before expiry -> replay still refused!
+            let mut h2: *mut std::os::raw::c_void = std::ptr::null_mut();
+            assert_eq!(ffi::cowrie_nonce_ledger_open(c_nl.as_ptr(), now + 10, &mut h2), 0);
+            assert_eq!(
+                ffi::cowrie_nonce_ledger_consume(h2, n1.as_ptr(), now + 120, now + 10),
+                CowrieError::AuthMacMismatch.code()
+            );
+            ffi::cowrie_nonce_ledger_close(h2);
+
+            // Reopen past expiry + MAX_CLOCK_SKEW_SECS (30s) -> pruned cleanly
+            let mut h3: *mut std::os::raw::c_void = std::ptr::null_mut();
+            assert_eq!(ffi::cowrie_nonce_ledger_open(c_nl.as_ptr(), now + 200, &mut h3), 0);
+            assert_eq!(ffi::cowrie_nonce_ledger_consume(h3, n1.as_ptr(), now + 300, now + 200), 0);
+            ffi::cowrie_nonce_ledger_close(h3);
+        }
+        let _ = std::fs::remove_file(&nl_path);
+
+        // 2. Cached 100% full-file SHA-256 (`fingerprint_model_file_full_cached` + C-ABI)
+        let m_path = tmp.join(format!("cowrie_v2_full_sha_{}.bin", pid));
+        let m_link = tmp.join(format!("cowrie_v2_full_sha_{}.link", pid));
+        let _ = std::fs::remove_file(&m_path);
+        let _ = std::fs::remove_file(&m_link);
+        let mut weights = vec![0x42u8; 512 * 1024 + 13];
+        std::fs::write(&m_path, &weights).unwrap();
+        std::os::unix::fs::symlink(&m_path, &m_link).unwrap();
+
+        let expected_full = sha256_hex(&weights);
+        let got_full_1 = fingerprint_model_file_full_cached(&m_path).unwrap();
+        let got_full_2 = fingerprint_model_file_full_cached(&m_path).unwrap(); // cache hit
+        assert_eq!(got_full_1, expected_full);
+        assert_eq!(got_full_2, expected_full);
+        // Symlink rejected by O_NOFOLLOW
+        assert_eq!(fingerprint_model_file_full_cached(&m_link).unwrap_err(), CowrieError::IoError);
+
+        // C-ABI check
+        let c_m = CString::new(m_path.to_str().unwrap()).unwrap();
+        let mut hex_buf = [0u8; 65];
+        unsafe {
+            assert_eq!(
+                ffi::cowrie_model_fingerprint_full(c_m.as_ptr(), hex_buf.as_mut_ptr() as *mut std::os::raw::c_char),
+                0
+            );
+        }
+        assert_eq!(std::str::from_utf8(&hex_buf[..64]).unwrap(), expected_full);
+        assert_eq!(hex_buf[64], 0);
+
+        // Mutate file + change size -> cache invalidates and returns new SHA-256!
+        weights.push(0x99);
+        std::fs::write(&m_path, &weights).unwrap();
+        let got_full_3 = fingerprint_model_file_full_cached(&m_path).unwrap();
+        assert_eq!(got_full_3, sha256_hex(&weights));
+        assert_ne!(got_full_3, expected_full);
+        let _ = std::fs::remove_file(&m_path);
+        let _ = std::fs::remove_file(&m_link);
+
+        // 3. Lifetime III Read-Only CWRF (flags=0) NVMe Adapter Pack Verifier
+        let ap_path = tmp.join(format!("cowrie_v2_adapter_{}.cwrf", pid));
+        let ap_link = tmp.join(format!("cowrie_v2_adapter_{}.link", pid));
+        let _ = std::fs::remove_file(&ap_path);
+        let _ = std::fs::remove_file(&ap_link);
+
+        let base_sha = sha256_hex(b"Gemma-4-base-weights");
+        let wrong_sha = sha256_hex(b"Different-base-weights");
+        let manifest_json = format!(
+            r#"{{"kind":"cowrie.adapter_pack.v1","base_model_sha":"{}","lora_a":{{"$tensor":0,"dtype":"f16","shape":[64,16],"space":"lora"}},"router_bias":{{"$tensor":1,"dtype":"f16","shape":[32],"space":"router"}}}}"#,
+            base_sha
+        );
+        let manifest_val = parse_json_to_value(&manifest_json).unwrap();
+        let f0 = encode_frame(&manifest_val, AUTH_SYS_POLICY, EPI_OBSERVED).unwrap();
+        let t0 = vec![0x11u8; 64 * 16 * 2];
+        let t1 = vec![0x22u8; 32 * 2];
+        let shard_bytes = build_shard_16kb(&[&f0], &[&t0, &t1], 0);
+        std::fs::write(&ap_path, &shard_bytes).unwrap();
+        std::fs::set_permissions(&ap_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&ap_path, &ap_link).unwrap();
+
+        let (root, tcnt) = verify_adapter_pack_cwrf(&ap_path, &base_sha).unwrap();
+        assert_eq!(tcnt, 2);
+        assert_eq!(verify_adapter_pack_cwrf(&ap_path, &wrong_sha).unwrap_err(), CowrieError::ModelMismatch);
+        assert_eq!(verify_adapter_pack_cwrf(&ap_link, &base_sha).unwrap_err(), CowrieError::IoError);
+
+        // C-ABI check
+        let c_ap = CString::new(ap_path.to_str().unwrap()).unwrap();
+        let c_bsha = CString::new(base_sha.as_str()).unwrap();
+        let c_wsha = CString::new(wrong_sha.as_str()).unwrap();
+        let mut c_root = [0u8; 34];
+        let mut c_tcnt: u32 = 0;
+        unsafe {
+            assert_eq!(
+                ffi::cowrie_adapter_pack_verify_file(c_ap.as_ptr(), c_bsha.as_ptr(), c_root.as_mut_ptr(), &mut c_tcnt),
+                0
+            );
+            assert_eq!(c_root, root);
+            assert_eq!(c_tcnt, 2);
+            assert_eq!(
+                ffi::cowrie_adapter_pack_verify_file(c_ap.as_ptr(), c_wsha.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut()),
+                CowrieError::ModelMismatch.code()
+            );
+        }
+
+        // World-writable rejected (`0666`)
+        std::fs::set_permissions(&ap_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(verify_adapter_pack_cwrf(&ap_path, &base_sha).unwrap_err(), CowrieError::InvalidContract);
+        std::fs::set_permissions(&ap_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 1-bit tensor tamper caught (`ERR_ROOT_MISMATCH`)
+        let mut tampered = shard_bytes.clone();
+        tampered[PAGE_ALIGN + 100] ^= 0x01;
+        std::fs::write(&ap_path, &tampered).unwrap();
+        assert_eq!(verify_adapter_pack_cwrf(&ap_path, &base_sha).unwrap_err(), CowrieError::RootMismatch);
+
+        // Wrong kind rejected (`ERR_INVALID_CONTRACT`)
+        let bad_kind_val = parse_json_to_value(&format!(
+            r#"{{"kind":"cowrie.not_adapter.v1","base_model_sha":"{}"}}"#,
+            base_sha
+        ))
+        .unwrap();
+        let bad_f0 = encode_frame(&bad_kind_val, AUTH_SYS_POLICY, EPI_OBSERVED).unwrap();
+        std::fs::write(&ap_path, build_shard_16kb(&[&bad_f0], &[&t0], 0)).unwrap();
+        assert_eq!(verify_adapter_pack_cwrf(&ap_path, &base_sha).unwrap_err(), CowrieError::InvalidContract);
+
+        // StatePage (flags=1) passed as adapter pack rejected (`ERR_INVALID_CONTRACT`)
+        save_statepage_atomic_ext(&ap_path, &base_sha, &base_sha, "eureka", 1, 128, 0, 0, &t0, None).unwrap();
+        assert_eq!(verify_adapter_pack_cwrf(&ap_path, &base_sha).unwrap_err(), CowrieError::InvalidContract);
+
+        let _ = std::fs::remove_file(&ap_path);
+        let _ = std::fs::remove_file(&ap_link);
     }
 }

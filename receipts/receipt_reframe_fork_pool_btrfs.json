@@ -3,7 +3,7 @@
   "date": "2026-11-29T09:52:56-0600",
   "host": "fedora",
   "cpu_count": 16,
-  "filesystem": "btrfs (/home/omen)",
+  "filesystem": "btrfs (~)",
   "engine": "libcowrie_core.so (Rust SHA-NI parallel Merkle WorkerPool)",
   "baseline": "COWRIE_FORK_POOL_REINIT=0 (legacy single-threaded post-fork fallback)",
   "sample": "3 geometries (151-225 MB), median of 3 warm runs per arm + 32-task concurrent fork stress",

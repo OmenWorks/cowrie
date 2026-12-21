@@ -30,8 +30,29 @@ class _DuckFunctionTool:
     on_invoke_tool: Callable[[Any, str], Any]
 
 
+def _parse_strict_json_object(args_json: str) -> dict[str, Any]:
+    """Fail-closed RFC 8259 JSON object parser rejecting duplicate keys and non-object payloads."""
+    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"ERR_DUPLICATE_KEY: {k!r}")
+            out[k] = v
+        return out
+
+    parsed = json.loads(args_json, object_pairs_hook=_no_dups)
+    if not isinstance(parsed, dict):
+        raise ValueError("ERR_INVALID_JSON: tool arguments must be a JSON object")
+    return parsed
+
+
 class CowrieRunHooks:
-    """OpenAI Agents SDK `RunHooks`-compatible lifecycle hooks enforcing Cowrie causal taint & WAL auditing."""
+    """OpenAI Agents SDK `RunHooks`-compatible lifecycle hooks enforcing Cowrie causal taint & WAL auditing.
+
+    Note: upstream `RunHooks.on_tool_start(context, agent, tool)` does not expose raw tool arguments.
+    Use `CowrieOpenAIAgentsGuard.wrap_function_tool` / `wrap_tools` for full secret-path, `args_hash`,
+    and autonomy-lease enforcement.
+    """
 
     def __init__(self, guard: CowrieToolGuard):
         self.guard = guard
@@ -115,24 +136,32 @@ class CowrieOpenAIAgentsGuard(CowrieToolGuard):
 
         async def _guarded_invoke(ctx: Any, args_json: str) -> str:
             tokens = None
-            clean_args_json = args_json
-            parsed_args: Any = {}
-            if isinstance(args_json, str) and args_json.strip().startswith("{"):
+            resolved_action = action or self.classify_tool(tool_name)
+            parsed_args: dict[str, Any] = {}
+            clean_args_json = "{}"
+            if args_json is None or (isinstance(args_json, str) and not args_json.strip()):
+                parsed_args = {}
+                clean_args_json = "{}"
+            elif isinstance(args_json, str):
                 try:
-                    parsed = json.loads(args_json)
-                    if isinstance(parsed, dict):
-                        parsed_args = dict(parsed)
-                        if "_cowrie_cap_v2" in parsed:
-                            tokens = parsed.pop("_cowrie_cap_v2")
-                            parsed_args.pop("_cowrie_cap_v2", None)
-                        if "_cowrie_declassify" in parsed:
-                            tok_dec = parsed.pop("_cowrie_declassify")
-                            parsed_args.pop("_cowrie_declassify", None)
-                            if tokens is None:
-                                tokens = tok_dec
-                        clean_args_json = json.dumps(parsed, separators=(",", ":"))
-                except json.JSONDecodeError:
-                    pass
+                    parsed = _parse_strict_json_object(args_json)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    self._log_refusal("invalid_args_json", tool_name, str(exc))
+                    raise CowrieTaintBlockedError(
+                        tool_name, resolved_action, ["invalid_args_json"], reason="ERR_INVALID_JSON"
+                    ) from exc
+                tokens = parsed.pop("_cowrie_cap_v2", None)
+                tok_dec = parsed.pop("_cowrie_declassify", None)
+                if tokens is None:
+                    tokens = tok_dec
+                parsed_args = dict(parsed)
+                clean_dict = {k: v for k, v in parsed.items() if not str(k).startswith("_cowrie_")}
+                clean_args_json = json.dumps(clean_dict, separators=(",", ":"))
+            else:
+                self._log_refusal("invalid_args_json", tool_name, "non_string_args_json")
+                raise CowrieTaintBlockedError(
+                    tool_name, resolved_action, ["invalid_args_json"], reason="ERR_INVALID_JSON"
+                )
             if tokens is None:
                 tokens = getattr(ctx, "cowrie_declassify_tokens", None)
             await self.acheck_before_call(

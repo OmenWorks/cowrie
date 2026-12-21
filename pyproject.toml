@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cowrie-ai"
-version = "1.3.1"
+version = "2.0.0"
 description = "16 KB-aligned content-addressed AI container, Profile E/C verified KV StatePages (vLLM V4 / llama.cpp), S3 semantic capsules, Capability V2, tiered Autonomy Leases (COWRIE_LEASE_V1), and offline verify-bundle runtime."
 authors = [{ name = "Femi Adeniran", email = "hello@omenworks.dev" }]
 readme = "README.pypi.md"
@@ -25,8 +25,8 @@ dependencies = []
 [project.urls]
 Homepage = "https://omenworks.dev/"
 Repository = "https://github.com/OmenWorks/cowrie"
-Documentation = "https://github.com/OmenWorks/cowrie/blob/v1.3.1/docs/QUICKSTART.md"
-Changelog = "https://github.com/OmenWorks/cowrie/blob/v1.3.1/CHANGELOG.md"
+Documentation = "https://github.com/OmenWorks/cowrie/blob/main/SPEC.md"
+Changelog = "https://github.com/OmenWorks/cowrie/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 vllm = ["torch>=2.2", "vllm>=0.15.0"]
@@ -34,7 +34,6 @@ langgraph = ["langgraph>=0.2"]
 pydantic-ai = ["pydantic-ai>=0.1"]
 openai-agents = ["openai-agents>=0.0.10"]
 diffusers = ["torch>=2.2", "diffusers>=0.30"]
-lancedb = ["lancedb>=0.15"]
 
 [project.scripts]
 cowrie = "cowrie._cli:main"

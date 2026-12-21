@@ -4,7 +4,7 @@
   "workstation": {
     "cpu": "AMD Ryzen 7 7700X (SHA-NI + AVX2)",
     "gpu": "NVIDIA GeForce RTX 3090 (24 GiB, PCIe Gen4 x16, CUDA 13.1)",
-    "nvme": "/dev/nvme1n1p3 (/home/omen/.cache, btrfs on physical NVMe)",
+    "nvme": "/dev/nvme1n1p3 (~/.cache, btrfs on physical NVMe)",
     "node": "v22",
     "browser": "Headless Chrome 135.0.7049.42 (WebAssembly.instantiate)"
   },
@@ -70,8 +70,8 @@
     },
     "eureka_creative_v7": {
       "files": [
-        "/home/omen/worktrees/eureka-engine/creative/ec_cowrie.h",
-        "/home/omen/worktrees/eureka-engine/creative/ec_cowrie.c",
+        "~/worktrees/eureka-engine/creative/ec_cowrie.h",
+        "~/worktrees/eureka-engine/creative/ec_cowrie.c",
         "adapters/eureka/ec_cowrie.h",
         "adapters/eureka/ec_cowrie.c"
       ],

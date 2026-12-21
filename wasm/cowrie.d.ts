@@ -38,6 +38,32 @@ export interface VerifiedStatePage {
   ctxTokens: number;
 }
 
+export interface CapabilityTokenV2 {
+  version: 2;
+  cid: string;
+  action: CowrieAction;
+  tool: string;
+  args_hash: string;
+  destination: string;
+  session_id: string;
+  issued_at: number;
+  expiry: number;
+  nonce: string;
+  sig: string;
+  session_taint_root?: string;
+}
+
+export interface VerifyCapabilityV2Options {
+  expectedTargetCid34: Uint8Array;
+  expectedAction: CowrieAction;
+  expectedToolName: string;
+  expectedArgs: unknown;
+  expectedDestination: string;
+  expectedSessionId: string;
+  nowUnixSecs: number | bigint;
+  maxTtlSecs?: number | bigint;
+}
+
 export interface CowrieWasmClient {
   readonly exports: WebAssembly.Exports;
   sha256Hex(bytes: Uint8Array | string): string;
@@ -71,19 +97,23 @@ export interface CowrieWasmClient {
   propagateAuthority(baseAuth: number, parentAuths?: Iterable<number>): number;
   isTainted(auth: number): boolean;
   ed25519Pubkey(seed32: Uint8Array): Uint8Array;
-  signDeclassification(
+  canonicalArgsHash(args: unknown): Uint8Array;
+  signCapabilityV2(
     seed32: Uint8Array,
     targetCid34: Uint8Array,
     action: CowrieAction,
-    expiryUnixSecs: number | bigint
-  ): Uint8Array;
-  verifyDeclassification(
-    pubkey32: Uint8Array,
-    targetCid34: Uint8Array,
-    action: CowrieAction,
+    toolName: string,
+    args: unknown,
+    destination: string,
+    sessionId: string,
+    issuedAtUnixSecs: number | bigint,
     expiryUnixSecs: number | bigint,
-    sig64: Uint8Array,
-    nowUnixSecs: number | bigint
+    nonce16: Uint8Array
+  ): CapabilityTokenV2;
+  verifyCapabilityV2(
+    pubkey32: Uint8Array,
+    token: CapabilityTokenV2,
+    opts: VerifyCapabilityV2Options
   ): boolean;
 }
 

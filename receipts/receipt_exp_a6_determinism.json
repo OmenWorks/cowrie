@@ -3,7 +3,7 @@
   "claim": "Determinism across N=20 repeated store->restore cycles + nondeterminism source characterization",
   "date": "2026-11-28",
   "runtime": {
-    "engine": "llama.cpp (/home/omen/llama-d1-src/build/bin/libllama.so) + cowrie_llama_statepage.hpp",
+    "engine": "llama.cpp (~/llama-d1-src/build/bin/libllama.so) + cowrie_llama_statepage.hpp",
     "gpu": "NVIDIA GeForce RTX 3090 (24 GiB)",
     "libcowrie_core": "/tmp/cowrie-cargo-target/release/libcowrie_core.so",
     "hmac_sha256": true,
@@ -16,7 +16,7 @@
   },
   "runs": [
     {
-      "model": "/home/omen/.local/share/models/Qwen3.5-0.8B-Q4_K_M.gguf",
+      "model": "~/.local/share/models/Qwen3.5-0.8B-Q4_K_M.gguf",
       "prefix_tokens": 2643,
       "n_cycles": 20,
       "modes": [
@@ -55,7 +55,7 @@
       "lock_held_s": 8.83
     },
     {
-      "model": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+      "model": "~/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
       "prefix_tokens": 2643,
       "n_cycles": 20,
       "modes": [

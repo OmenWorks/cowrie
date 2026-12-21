@@ -16,12 +16,16 @@ def _is_safe_exec(path: Path, require_owner: bool = False) -> bool:
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
-    if sys.platform != "win32" and (st.st_mode & 0o111) == 0:
-        return False
+    if sys.platform != "win32":
+        if (st.st_mode & 0o111) == 0:
+            return False
+        # Unconditionally refuse world-writable executables on POSIX regardless of require_owner.
+        if (st.st_mode & 0o002) != 0:
+            return False
     if require_owner and hasattr(os, "geteuid"):
         if st.st_uid not in (os.geteuid(), 0):
             return False
-        if (st.st_mode & 0o002) != 0:
+        if (st.st_mode & 0o020) != 0:
             return False
     return True
 
@@ -31,7 +35,7 @@ def find_cli_binary() -> Path:
     env_bin = os.environ.get("COWRIE_BIN")
     if env_bin:
         p = Path(env_bin)
-        if _is_safe_exec(p, require_owner=False):
+        if _is_safe_exec(p, require_owner=True):
             return p
 
     pkg_dir = Path(__file__).resolve().parent

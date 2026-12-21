@@ -2,7 +2,7 @@
   "cpu": "AMD Ryzen 7 7700X 8-Core Processor",
   "logical_cpus": 16,
   "shani": true,
-  "dir": "/home/omen/.cache/cowrie-write-bench",
+  "dir": "~/.cache/cowrie-write-bench",
   "mount": {
     "target": "/home",
     "source": "/dev/nvme1n1p3[/home]",

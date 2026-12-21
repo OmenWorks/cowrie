@@ -16,7 +16,7 @@ use crate::canonical::{
 };
 use crate::ed25519::{
     canonical_args_hash_value, ed25519_sign, ed25519_verify_strict, CapabilityTokenV2,
-    DEFAULT_MAX_CAP_TTL_SECS,
+    DEFAULT_MAX_CAP_TTL_SECS, TAINT_SET_CID_PREFIX,
 };
 use crate::sha256::{content_address, sha256, to_hex, Sha256};
 use crate::shard::{parse_shard_header, verify_shard_and_localize};
@@ -32,7 +32,6 @@ const WAL_REC_MAGIC: &[u8; 4] = b"CWLR";
 const WAL_HDR_BYTES: usize = 32;
 const WAL_KIND_FRAME: u8 = 0;
 const WAL_KIND_TOMBSTONE: u8 = 1;
-const WAL_KIND_IVF_VEC: u8 = 2;
 
 #[derive(Clone, Debug)]
 pub struct TrustKeyEntry {
@@ -249,11 +248,6 @@ pub fn verify_wal_bytes_strict(raw: &[u8]) -> Result<VerifiedWalSegment, CowrieE
                     return Err(CowrieError::InvalidContract);
                 }
             }
-            WAL_KIND_IVF_VEC => {
-                if payload.len() <= 16 {
-                    return Err(CowrieError::InvalidContract);
-                }
-            }
             _ => return Err(CowrieError::InvalidContract),
         }
         prev_hash = got_hash;
@@ -366,6 +360,16 @@ pub fn verify_evidence_bundle_offline(
         Some(Value::Str(s)) => Some(parse_hex_exact::<32>(s)?),
         _ => return Err(CowrieError::InvalidContract),
     };
+    if let Some(tr_val) = map_get(manifest, "time_range") {
+        if !matches!(tr_val, Value::Null) {
+            let tr = map_entries(tr_val)?;
+            let tr_start = req_u64(tr, "start")?;
+            let tr_end = req_u64(tr, "end")?;
+            if tr_start > tr_end {
+                return Err(CowrieError::InvalidContract);
+            }
+        }
+    }
 
     let expected_total_frames = 2usize
         .checked_add(seg_count)
@@ -385,6 +389,7 @@ pub fn verify_evidence_bundle_offline(
         return Err(CowrieError::InvalidContract);
     }
     let trust_bundle_epoch = req_u64(tb, "revocation_epoch")?;
+    let tb_issued_at = opt_u64(tb, "issued_at")?;
     let tb_root_pk = parse_hex_exact::<32>(req_str(tb, "root_pubkey")?)?;
     if &tb_root_pk != expected_root_pubkey {
         return Err(CowrieError::AuthMacMismatch);
@@ -417,6 +422,9 @@ pub fn verify_evidence_bundle_offline(
         }
         let valid_from = req_u64(ke, "valid_from")?;
         let valid_until = opt_u64(ke, "valid_until")?.unwrap_or(0);
+        if valid_until != 0 && valid_until < valid_from {
+            return Err(CowrieError::InvalidContract);
+        }
         let revoked_at = opt_u64(ke, "revoked_at")?.unwrap_or(0);
         if keys_by_kid.contains_key(&kid) {
             return Err(CowrieError::DuplicateKey);
@@ -449,13 +457,20 @@ pub fn verify_evidence_bundle_offline(
         return Err(CowrieError::RootMismatch);
     }
     let seal_issued_at = req_u64(seal, "issued_at")?;
+    if let Some(tbi) = tb_issued_at {
+        if seal_issued_at < tbi {
+            return Err(CowrieError::AuthMacMismatch);
+        }
+    }
     let signer_kid = req_str(seal, "signer_kid")?;
     let seal_sig = parse_hex_exact::<64>(req_str(seal, "sig")?)?;
     let seal_pk = if signer_kid == "root" {
         *expected_root_pubkey
     } else {
         let ke = keys_by_kid.get(signer_kid).ok_or(CowrieError::AuthMacMismatch)?;
-        if !key_valid_at(ke, seal_issued_at) {
+        // Only an unrevoked `active_sign` key valid at `seal_issued_at` may seal an EvidenceBundle
+        // (blocks revoked/historical/verify_only keys from forging bundles via backdated `issued_at`).
+        if ke.state != "active_sign" || ke.revoked_at != 0 || !key_valid_at(ke, seal_issued_at) {
             return Err(CowrieError::AuthMacMismatch);
         }
         ke.pubkey
@@ -466,15 +481,22 @@ pub fn verify_evidence_bundle_offline(
         return Err(CowrieError::AuthMacMismatch);
     }
 
-    // 5. Verify embedded .cwwal segments + optional rollback anchor
+    // 5. Verify embedded .cwwal segments + per-node sequence continuity + optional rollback anchor
     let mut wal_records_verified = 0usize;
     let mut max_next_seq: Option<u64> = None;
     let mut last_head_hash: Option<[u8; 32]> = None;
+    let mut head_hash_ambiguous = false;
+    let mut node_last_state: HashMap<String, (u64, [u8; 32])> = HashMap::new();
     for idx in 2..(2 + seg_count) {
         let seg = map_entries(&decoded[idx])?;
         if req_str(seg, "schema")? != "cowrie.cwwal_segment.v1" {
             return Err(CowrieError::InvalidContract);
         }
+        let node_id = match map_get(seg, "node_id") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::Str(s)) => s.clone(),
+            _ => return Err(CowrieError::InvalidContract),
+        };
         let claimed_base = req_u64(seg, "base_seq")?;
         let claimed_next = req_u64(seg, "next_seq")?;
         let claimed_head = parse_hex_exact::<32>(req_str(seg, "head_hash")?)?;
@@ -489,25 +511,59 @@ pub fn verify_evidence_bundle_offline(
         {
             return Err(CowrieError::RootMismatch);
         }
+        // Reject omitted/spliced sequence gaps or unchained 0-record CWAL v2 base_seq spoofing
+        if verified.record_count == 0 && verified.base_seq > 0 {
+            match node_last_state.get(&node_id) {
+                Some(&(prev_next, prev_head))
+                    if verified.base_seq == prev_next && verified.head_hash == prev_head => {}
+                _ => return Err(CowrieError::RootMismatch),
+            }
+        } else if let Some(&(prev_next, prev_head)) = node_last_state.get(&node_id) {
+            if verified.base_seq != prev_next {
+                return Err(CowrieError::RootMismatch);
+            }
+            if verified.record_count == 0 && verified.head_hash != prev_head {
+                return Err(CowrieError::RootMismatch);
+            }
+        }
+        node_last_state.insert(node_id, (verified.next_seq, verified.head_hash));
         wal_records_verified += verified.record_count;
-        if max_next_seq.map(|m| verified.next_seq >= m).unwrap_or(true) {
-            max_next_seq = Some(verified.next_seq);
-            last_head_hash = Some(verified.head_hash);
+        // Never allow a 0-record segment with next_seq > 0 to advance max_next_seq or overwrite last_head_hash.
+        if verified.record_count > 0 || verified.next_seq == 0 {
+            match max_next_seq {
+                None => {
+                    max_next_seq = Some(verified.next_seq);
+                    last_head_hash = Some(verified.head_hash);
+                    head_hash_ambiguous = false;
+                }
+                Some(m) if verified.next_seq > m => {
+                    max_next_seq = Some(verified.next_seq);
+                    last_head_hash = Some(verified.head_hash);
+                    head_hash_ambiguous = false;
+                }
+                Some(m) if verified.next_seq == m => {
+                    if last_head_hash != Some(verified.head_hash) {
+                        head_hash_ambiguous = true;
+                    }
+                }
+                _ => {}
+            }
         }
     }
     if let Some(min_seq) = anchor_min_next_seq {
-        if max_next_seq.unwrap_or(0) < min_seq {
+        if max_next_seq.unwrap_or(0) < min_seq || (min_seq > 0 && wal_records_verified == 0) {
             return Err(CowrieError::RootMismatch);
         }
     }
     if let Some(exp_head) = anchor_head_hash {
-        if last_head_hash != Some(exp_head) {
+        if head_hash_ambiguous || last_head_hash != Some(exp_head) {
             return Err(CowrieError::RootMismatch);
         }
     }
 
     // 6. Verify every Approval & COWRIE_CAP_V2 signature against historical kid + args_hash
     let mut cap_v2_signatures_verified = 0usize;
+    let mut max_token_issued_at: u64 = 0;
     let mut seen_nonces: HashSet<([u8; 16], String, String)> = HashSet::new();
     for idx in (2 + seg_count)..(2 + seg_count + approval_count) {
         let appr = map_entries(&decoded[idx])?;
@@ -528,7 +584,32 @@ pub fn verify_evidence_bundle_offline(
         if req_u64(tok_map, "version")? != 2 {
             return Err(CowrieError::AuthMacMismatch);
         }
-        let cid = parse_hex_exact::<34>(req_str(tok_map, "cid")?)?;
+        let cid_opt = match map_get(tok_map, "cid") {
+            None | Some(Value::Null) => None,
+            Some(Value::Str(s)) if !s.is_empty() => Some(parse_hex_exact::<34>(s)?),
+            _ => return Err(CowrieError::InvalidContract),
+        };
+        let root_opt = match map_get(tok_map, "session_taint_root") {
+            None | Some(Value::Null) => None,
+            Some(Value::Str(s)) if !s.is_empty() => Some(parse_hex_exact::<32>(s)?),
+            _ => return Err(CowrieError::InvalidContract),
+        };
+        let cid = match (cid_opt, root_opt) {
+            (Some(c), None) => c,
+            (None, Some(r)) => {
+                let mut out = [0u8; 34];
+                out[0..2].copy_from_slice(&TAINT_SET_CID_PREFIX);
+                out[2..34].copy_from_slice(&r);
+                out
+            }
+            (Some(c), Some(r)) => {
+                if c[0..2] != TAINT_SET_CID_PREFIX || c[2..34] != r {
+                    return Err(CowrieError::InvalidContract);
+                }
+                c
+            }
+            (None, None) => return Err(CowrieError::InvalidContract),
+        };
         let action = parse_action_name(req_str(tok_map, "action")?)?;
         let tool = req_str(tok_map, "tool")?.to_string();
         let tok_args_hash = parse_hex_exact::<32>(req_str(tok_map, "args_hash")?)?;
@@ -539,13 +620,22 @@ pub fn verify_evidence_bundle_offline(
         let nonce = parse_hex_exact::<16>(req_str(tok_map, "nonce")?)?;
         let sig = parse_hex_exact::<64>(req_str(tok_map, "sig")?)?;
 
+        if issued_at > max_token_issued_at {
+            max_token_issued_at = issued_at;
+        }
+
         // Check historical key lifecycle at token.issued_at
         if !key_valid_at(ke, issued_at) {
             return Err(CowrieError::AuthMacMismatch);
         }
 
-        // Verify args_hash binds exact logged canonical args
+        // Verify args_hash binds exact logged canonical args (reject smuggled `_cowrie_*` keys)
         let args_val = map_get(appr, "args").ok_or(CowrieError::InvalidContract)?;
+        if let Value::Map(arg_entries) = args_val {
+            if arg_entries.iter().any(|(k, _)| k.starts_with("_cowrie_")) {
+                return Err(CowrieError::InvalidContract);
+            }
+        }
         let computed_args_hash = canonical_args_hash_value(args_val)?;
         if computed_args_hash != tok_args_hash {
             return Err(CowrieError::AuthMacMismatch);
@@ -581,6 +671,10 @@ pub fn verify_evidence_bundle_offline(
             DEFAULT_MAX_CAP_TTL_SECS,
         )?;
         cap_v2_signatures_verified += 1;
+    }
+
+    if seal_issued_at < max_token_issued_at {
+        return Err(CowrieError::AuthMacMismatch);
     }
 
     Ok(EvidenceVerificationReport {

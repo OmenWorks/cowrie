@@ -9,7 +9,7 @@
   "llama_cpp_cells_6_of_6_pass": [
     {
       "engine": "llama.cpp (C++ cowrie_llama_statepage.hpp, RTX 3090, btrfs NVMe)",
-      "model_path": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+      "model_path": "~/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
       "n_ctx": 8192,
       "prefix_tokens": 5334,
       "query_tokens": 23,
@@ -43,7 +43,7 @@
     },
     {
       "engine": "llama.cpp (C++ cowrie_llama_statepage.hpp, RTX 3090, btrfs NVMe)",
-      "model_path": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+      "model_path": "~/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
       "n_ctx": 16384,
       "prefix_tokens": 15969,
       "query_tokens": 23,
@@ -145,7 +145,7 @@
     },
     {
       "engine": "llama.cpp (C++ cowrie_llama_statepage.hpp, RTX 3090, btrfs NVMe)",
-      "model_path": "/home/omen/.local/share/models/Kev-4B-Q4_K_M.gguf",
+      "model_path": "~/.local/share/models/Kev-4B-Q4_K_M.gguf",
       "n_ctx": 8192,
       "prefix_tokens": 5334,
       "query_tokens": 23,

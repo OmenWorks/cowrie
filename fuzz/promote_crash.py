@@ -3,7 +3,7 @@
 regression case in `harness/cases/10_fuzz_regressions.jsonl` with `provenance: "fuzz-crash"`.
 
 Usage:
-  python3 fuzz/promote_crash.py <target: frame|shard|statepage|ivf> <artifact_path> <expected_code> <note>
+  python3 fuzz/promote_crash.py <target: frame|shard|statepage> <artifact_path> <expected_code> <note>
 """
 
 from __future__ import annotations
@@ -20,14 +20,13 @@ TARGET_TO_CONTAINER = {
     "frame": ("cowr", ["rust", "py", "wasm"]),
     "shard": ("cwrf", ["rust", "wasm"]),
     "statepage": ("cwsp", ["rust", "wasm"]),
-    "ivf": ("cwiv", ["rust"]),
 }
 
 
 def main() -> int:
     if len(sys.argv) < 5:
         print(
-            "Usage: python3 fuzz/promote_crash.py <frame|shard|statepage|ivf> <artifact_path> <expect_code> <note>",
+            "Usage: python3 fuzz/promote_crash.py <frame|shard|statepage> <artifact_path> <expect_code> <note>",
             file=sys.stderr,
         )
         return 2

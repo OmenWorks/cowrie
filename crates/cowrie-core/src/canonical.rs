@@ -117,9 +117,15 @@ pub fn checked_tensor_min_bytes(dtype: u8, dims: &[u64]) -> Result<u64, CowrieEr
         return Err(CowrieError::InvalidContract);
     }
     let mut elems: u64 = 1;
+    let mut has_zero = false;
     for &d in dims {
-        elems = elems.checked_mul(d).ok_or(CowrieError::AllocLimit)?;
+        if d == 0 {
+            has_zero = true;
+        } else {
+            elems = elems.checked_mul(d).ok_or(CowrieError::AllocLimit)?;
+        }
     }
+    let elems = if has_zero { 0 } else { elems };
     match dtype {
         DTYPE_F32 | DTYPE_I32 => elems.checked_mul(4).ok_or(CowrieError::AllocLimit),
         DTYPE_F16 | DTYPE_BF16 => elems.checked_mul(2).ok_or(CowrieError::AllocLimit),
@@ -1032,11 +1038,12 @@ fn is_reserved_sentinel_key(k: &str) -> bool {
     matches!(k, "$bytes" | "$tensor" | "$float" | "$map")
 }
 
-fn try_promote_sentinel_map(pairs: &[(String, Value)]) -> Result<Option<Value>, CowrieError> {
+fn try_promote_sentinel_map(mut pairs: Vec<(String, Value)>) -> Result<Value, CowrieError> {
     if pairs.iter().any(|(k, _)| k == "$map") {
         if pairs.len() == 1 && pairs[0].0 == "$map" {
-            if let Value::Map(inner) = &pairs[0].1 {
-                return Ok(Some(Value::Map(inner.clone())));
+            let (_, val) = pairs.pop().unwrap();
+            if let Value::Map(inner) = val {
+                return Ok(Value::Map(inner));
             }
         }
         return Err(CowrieError::InvalidContract);
@@ -1046,9 +1053,9 @@ fn try_promote_sentinel_map(pairs: &[(String, Value)]) -> Result<Option<Value>, 
         if pairs.len() == 1 && pairs[0].0 == "$float" {
             if let Value::Str(tag) = &pairs[0].1 {
                 match tag.as_str() {
-                    "NaN" => return Ok(Some(Value::FloatBits(CANON_QNAN_BITS))),
-                    "Infinity" => return Ok(Some(Value::from_f64(f64::INFINITY))),
-                    "-Infinity" => return Ok(Some(Value::from_f64(f64::NEG_INFINITY))),
+                    "NaN" => return Ok(Value::FloatBits(CANON_QNAN_BITS)),
+                    "Infinity" => return Ok(Value::from_f64(f64::INFINITY)),
+                    "-Infinity" => return Ok(Value::from_f64(f64::NEG_INFINITY)),
                     _ => return Err(CowrieError::InvalidContract),
                 }
             }
@@ -1060,7 +1067,7 @@ fn try_promote_sentinel_map(pairs: &[(String, Value)]) -> Result<Option<Value>, 
         if pairs.len() == 1 && pairs[0].0 == "$bytes" {
             if let Value::Str(hex) = &pairs[0].1 {
                 if let Some(raw) = decode_hex_strict(hex) {
-                    return Ok(Some(Value::Bytes(raw)));
+                    return Ok(Value::Bytes(raw));
                 }
             }
         }
@@ -1080,10 +1087,10 @@ fn try_promote_sentinel_map(pairs: &[(String, Value)]) -> Result<Option<Value>, 
                         return Err(CowrieError::DuplicateKey);
                     }
                     match v {
-                        Value::Int(n) if *n >= 0 && (*n as u64) <= u32::MAX as u64 => {
-                            idx_opt = Some(*n as u32)
+                        Value::Int(n) if n >= 0 && (n as u64) <= u32::MAX as u64 => {
+                            idx_opt = Some(n as u32)
                         }
-                        Value::Uint(u) if *u <= u32::MAX as u64 => idx_opt = Some(*u as u32),
+                        Value::Uint(u) if u <= u32::MAX as u64 => idx_opt = Some(u as u32),
                         _ => return Err(CowrieError::InvalidContract),
                     }
                 }
@@ -1093,7 +1100,7 @@ fn try_promote_sentinel_map(pairs: &[(String, Value)]) -> Result<Option<Value>, 
                     }
                     match v {
                         Value::Str(s) => {
-                            dtype_opt = Some(dtype_from_str(s).ok_or(CowrieError::InvalidContract)?);
+                            dtype_opt = Some(dtype_from_str(&s).ok_or(CowrieError::InvalidContract)?);
                         }
                         _ => return Err(CowrieError::InvalidContract),
                     }
@@ -1107,8 +1114,8 @@ fn try_promote_sentinel_map(pairs: &[(String, Value)]) -> Result<Option<Value>, 
                             let mut ds = Vec::with_capacity(arr.len());
                             for item in arr {
                                 match item {
-                                    Value::Int(n) if *n >= 0 => ds.push(*n as u64),
-                                    Value::Uint(u) => ds.push(*u),
+                                    Value::Int(n) if n >= 0 => ds.push(n as u64),
+                                    Value::Uint(u) => ds.push(u),
                                     _ => return Err(CowrieError::InvalidContract),
                                 }
                             }
@@ -1123,7 +1130,7 @@ fn try_promote_sentinel_map(pairs: &[(String, Value)]) -> Result<Option<Value>, 
                     }
                     match v {
                         Value::Str(s) if !s.is_empty() && s.len() <= 256 => {
-                            space_opt = Some(s.clone());
+                            space_opt = Some(s);
                         }
                         _ => return Err(CowrieError::InvalidContract),
                     }
@@ -1136,16 +1143,16 @@ fn try_promote_sentinel_map(pairs: &[(String, Value)]) -> Result<Option<Value>, 
             (idx_opt, dtype_opt, dims_opt, space_opt)
         {
             let _ = checked_tensor_min_bytes(dtype, &dims)?;
-            return Ok(Some(Value::TensorRef {
+            return Ok(Value::TensorRef {
                 arena_idx,
                 dtype,
                 dims,
                 space,
-            }));
+            });
         }
         return Err(CowrieError::InvalidContract);
     }
-    Ok(None)
+    Ok(Value::Map(pairs))
 }
 
 /// Zero-dependency strict RFC 8259 JSON parser -> canonical `Value` (for CLI `cowrie pack` & FFI).
@@ -1244,9 +1251,7 @@ fn parse_json_impl(input: &str, promote_sentinels: bool) -> Result<Value, Cowrie
                         }
                     }
                     if self.promote_sentinels && promote_this_map {
-                        if let Some(promoted) = try_promote_sentinel_map(&pairs)? {
-                            return Ok(promoted);
-                        }
+                        return try_promote_sentinel_map(pairs);
                     }
                     Ok(Value::Map(pairs))
                 }

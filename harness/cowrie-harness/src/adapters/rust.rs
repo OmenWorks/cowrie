@@ -1,5 +1,5 @@
 //! Native Rust adapter calling `cowrie_core::ffi`, `cowrie_core::canonical`,
-//! and container readers (`ColocatedIvfReader`, `ZonedShardReader`, `WalStore`) directly.
+//! and `WalStore` directly.
 
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -9,9 +9,7 @@ use cowrie_core::canonical::{decode_frame_strict, encode_frame};
 use cowrie_core::ffi::{
     cowrie_frame_verify, cowrie_shard_verify, cowrie_statepage_verify_bytes,
 };
-use cowrie_core::ivf::ColocatedIvfReader;
 use cowrie_core::wal::WalStore;
-use cowrie_core::zonemap::ZonedShardReader;
 
 use crate::alloc_count::with_tracking_paused;
 use crate::oracle::{EvalContext, Oracle, Outcome};
@@ -83,26 +81,6 @@ impl RustOracle {
         } else {
             Outcome::err(rc as u32)
         }
-    }
-
-    fn eval_ivf(&self, bytes: &[u8]) -> Outcome {
-        eval_file_backed(bytes, "cwiv", |p| {
-            let reader = ColocatedIvfReader::open(p)?;
-            if reader.k > 0 && reader.dim > 0 {
-                let q = vec![1i8; reader.dim];
-                let _ = reader.search_trusted(&q, reader.k.min(4), 8, 0.0)?;
-            }
-            Ok(None)
-        })
-    }
-
-    fn eval_zonemap(&self, bytes: &[u8]) -> Outcome {
-        eval_file_backed(bytes, "cwzm", |p| {
-            let reader = ZonedShardReader::open(p)?;
-            // Scan all pages with Merkle verification enabled so data-page tampering/slack is caught.
-            let _ = reader.query_key_range(i64::MIN, i64::MAX, false, true)?;
-            Ok(Some(reader.merkle_root))
-        })
     }
 
     fn eval_wal(&self, bytes: &[u8]) -> Outcome {
@@ -204,8 +182,6 @@ impl Oracle for RustOracle {
             return match kind {
                 "cwsp" => self.eval_statepage(bytes, ctx.hmac_key),
                 "cwrf" => self.eval_shard(bytes),
-                "cwiv" => self.eval_ivf(bytes),
-                "cwzm" => self.eval_zonemap(bytes),
                 "cwal" => self.eval_wal(bytes),
                 _ => self.eval_frame(bytes),
             };
@@ -227,13 +203,7 @@ impl Oracle for RustOracle {
             return self.eval_shard(bytes);
         }
 
-        // 3. CWIV / CWZM / CWAL containers
-        if bytes.starts_with(b"CWIV") {
-            return self.eval_ivf(bytes);
-        }
-        if bytes.starts_with(b"CWZM") {
-            return self.eval_zonemap(bytes);
-        }
+        // 3. CWAL write-ahead log
         if bytes.starts_with(b"CWAL") {
             return self.eval_wal(bytes);
         }

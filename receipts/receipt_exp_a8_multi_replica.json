@@ -5,7 +5,7 @@
   "hardware": {
     "cpu_cores_logical": 16,
     "shani": true,
-    "nvme_path": "/home/omen/.cache/cowrie-a8-multireplica",
+    "nvme_path": "~/.cache/cowrie-a8-multireplica",
     "note": "Spawned independent OS processes (full SHA-NI WorkerPool per reader). Excludes GPU H2D PCIe transfer (~7.5-15 ms) and cross-host network/NFS latency."
   },
   "shared_shard_profiles": [

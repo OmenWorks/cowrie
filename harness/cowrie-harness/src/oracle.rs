@@ -82,7 +82,7 @@ pub struct EvalContext<'a> {
     pub hmac_key: Option<&'a [u8]>,
 }
 
-/// Uniform trait implemented by all four oracle adapters (Rust, Python, wasm32, Bend/Lean).
+/// Uniform trait implemented by all three oracle adapters (Rust, Python, wasm32).
 pub trait Oracle {
     fn name(&self) -> &'static str;
     fn eval(&self, bytes: &[u8]) -> Outcome;

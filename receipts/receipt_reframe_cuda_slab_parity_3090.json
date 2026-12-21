@@ -3,7 +3,7 @@
   "date": "2026-11-29T09:53:01-0600",
   "gpu": "NVIDIA GeForce RTX 3090",
   "engine": "PyTorch CUDA + CowrieKVConnectorV1 + libcowrie_core.so",
-  "filesystem": "btrfs (/home/omen)",
+  "filesystem": "btrfs (~)",
   "baseline": "COWRIE_FAST_WRITE_PATH=0 (3-copy synchronous staging + durable=True)",
   "sample": "3 KV layouts (mla_4d 225MB, 2_blocks_first, blocks_2_first), steady-state slab reuse",
   "cases": [

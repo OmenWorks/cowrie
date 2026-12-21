@@ -379,10 +379,10 @@ pub fn print_table<W: Write>(
     writeln!(w, "=== COWRIE ADVERSARIAL HARNESS — DIFFERENTIAL REPORT ===")?;
     writeln!(
         w,
-        "{:<34} {:<10} {:<26} {:<24} {:<24} {:<24} {:<24}",
-        "CASE_ID", "STATUS", "EXPECT", "RUST", "PY", "WASM", "BEND"
+        "{:<34} {:<10} {:<26} {:<24} {:<24} {:<24}",
+        "CASE_ID", "STATUS", "EXPECT", "RUST", "PY", "WASM"
     )?;
-    writeln!(w, "{}", "-".repeat(168))?;
+    writeln!(w, "{}", "-".repeat(144))?;
 
     for r in &summary.reports {
         if !verbose && r.status == CaseStatus::Pass {
@@ -404,14 +404,13 @@ pub fn print_table<W: Write>(
         };
         writeln!(
             w,
-            "{:<34} {:<10} {:<26} {:<24} {:<24} {:<24} {:<24}",
+            "{:<34} {:<10} {:<26} {:<24} {:<24} {:<24}",
             r.id,
             status_str,
             r.expected_desc,
             lookup("rust"),
             lookup("py"),
             lookup("wasm"),
-            lookup("bend"),
         )?;
         if r.status != CaseStatus::Pass || verbose {
             for reason in &r.reasons {

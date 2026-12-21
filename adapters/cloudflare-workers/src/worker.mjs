@@ -1,15 +1,15 @@
 /**
- * Cowrie v1.2 Cloudflare Workers Edge MCP Proxy, Durable Object Session Store & Provenance Gateway.
+ * Cowrie Cloudflare Workers Edge MCP Proxy, Durable Object Session Store & Provenance Gateway.
  *
- * Runs zero-import `cowrie_core.wasm` (~102 KiB gzipped, ~0.7 ms isolate startup) natively inside
- * Cloudflare V8 Isolates with ZERO external npm dependencies:
- *   - GET  /health               : Liveness & engine metadata
- *   - POST /v1/verify            : Zero-alloc COWR/CWRF canonical + Merkle verification
- *   - POST /v1/lens              : Deterministic R0 / R1 / R2 / R2-Compact / Virtual Atlas lens
- *   - POST /v1/declassify/verify : Strict RFC 8032 Ed25519 capability token verification
- *   - POST /mcp                  : Streamable HTTP JSON-RPC 2.0 MCP proxy with `--virtualize`,
- *                                  synthetic `cowrie_get`, and causal `0x80` / `Ed25519` gating
- *                                  (stateful across isolate evictions via `CowrieMcpSessionDO`)
+ * Runs zero-import `cowrie_core.wasm` natively inside Cloudflare V8 Isolates with ZERO external npm dependencies:
+ *   - GET  /health    : Liveness & engine metadata
+ *   - POST /v1/verify : Zero-alloc COWR/CWRF canonical + Merkle verification
+ *   - POST /v1/lens   : Deterministic R0 / R1 / R2 / R2-Compact / Virtual Atlas lens
+ *   - POST /mcp       : Streamable HTTP JSON-RPC 2.0 MCP proxy with causal `0x80` / `Ed25519`
+ *                       Capability V2 gating and opt-in B2-b virtualization (`COWRIE_VIRTUALIZE_BYTES`,
+ *                       default `0`; set `>= 65536` for large-log / Spill Arena mode).
+ *                       Requires a Durable Object binding (`env.COWRIE_MCP_SESSION` or `env.COWRIE_SESSION`);
+ *                       fails closed with HTTP 503 when absent (no non-DO in-memory fallback).
  */
 
 import {
@@ -19,11 +19,7 @@ import {
   createCowrieWasm,
   fromHex,
 } from "../../../wasm/cowrie.mjs";
-import {
-  CowrieMcpMediator,
-  DEFAULT_VIRTUALIZE_BYTES,
-  StatelessChallengeVerifier,
-} from "../../../wasm/mcp-mediator.mjs";
+import { CowrieMcpMediator } from "../../../wasm/mcp-mediator.mjs";
 
 const DO_CHUNK_BYTES = 65536; // Stay well under Cloudflare DO 128 KiB per-key value limit
 
@@ -35,23 +31,18 @@ function jsonResponse(obj, status = 200) {
 }
 
 async function instantiateCowrieWasm(wasmSource) {
-  if (wasmSource instanceof WebAssembly.Module) {
-    const inst = await WebAssembly.instantiate(wasmSource, {});
-    const origInst = WebAssembly.instantiate;
-    WebAssembly.instantiate = async () => ({ instance: inst, module: wasmSource });
-    try {
-      return await createCowrieWasm(new Uint8Array(0));
-    } finally {
-      WebAssembly.instantiate = origInst;
-    }
-  }
   return createCowrieWasm(wasmSource);
 }
 
+function resolveSessionDOBinding(env) {
+  return env?.COWRIE_MCP_SESSION || env?.COWRIE_SESSION || null;
+}
+
 function buildMediatorOptions(env, sessionId = "default", destination = "local-mcp") {
-  const vBytes = Number(env?.COWRIE_VIRTUALIZE_BYTES ?? DEFAULT_VIRTUALIZE_BYTES);
+  const rawV = env?.COWRIE_VIRTUALIZE_BYTES;
+  const vBytes = rawV === undefined || rawV === null || rawV === "" ? 0 : Number(rawV);
   return {
-    virtualizeBytes: Number.isFinite(vBytes) ? vBytes : DEFAULT_VIRTUALIZE_BYTES,
+    virtualizeBytes: Number.isFinite(vBytes) && vBytes >= 0 ? vBytes : 0,
     ownerPubkeyHex: env?.COWRIE_OWNER_PUBKEY || null,
     sessionId: sessionId || "default",
     destination: env?.COWRIE_DESTINATION || destination || "local-mcp",
@@ -60,51 +51,65 @@ function buildMediatorOptions(env, sessionId = "default", destination = "local-m
   };
 }
 
-async function runMediatedMcpRequest(mediator, request, env, sessionId) {
+async function runMediatedMcpRequest(mediator, request, env, sessionId, onBeforeUpstream = null) {
   const rawReq = await request.text();
-  const decision = mediator.handleClientLine(rawReq);
-  if (decision.localResponse) {
-    return new Response(decision.localResponse, {
-      status: 200,
+  try {
+    const decision = mediator.handleClientLine(rawReq);
+    if (decision.localResponse) {
+      return new Response(decision.localResponse, {
+        status: 200,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+
+    // Flush consumed CapV2 nonces (and any pre-upstream state) before crossing the network boundary
+    // so an upstream timeout/exception + DO eviction can never permit CapV2 token replay.
+    if (typeof onBeforeUpstream === "function") {
+      await onBeforeUpstream();
+    }
+
+    const upstreamUrl = env?.UPSTREAM_MCP_URL;
+    if (!upstreamUrl) {
+      return jsonResponse(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32000, message: "UPSTREAM_MCP_URL is not configured" },
+        },
+        502
+      );
+    }
+
+    const fetcher = env?.UPSTREAM_FETCH || fetch;
+    const upstreamRes = await fetcher(upstreamUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(request.headers.get("authorization")
+          ? { authorization: request.headers.get("authorization") }
+          : {}),
+        "mcp-session-id": sessionId,
+      },
+      body: decision.forwardLine,
+    });
+    const upstreamText = await upstreamRes.text();
+    const mediated = mediator.handleServerLine(upstreamText);
+    return new Response(mediated, {
+      status: upstreamRes.status,
       headers: { "content-type": "application/json; charset=utf-8" },
     });
+  } finally {
+    // HTTP /mcp on CowrieMcpSessionDO is strictly 1:1 request-response (serialized via
+    // blockConcurrencyWhile); clear pendingCalls so failed/502/non-JSON upstream calls
+    // can never poison a later request that reuses the same JSON-RPC id.
+    mediator.pendingCalls.clear();
   }
-
-  const upstreamUrl = env?.UPSTREAM_MCP_URL;
-  if (!upstreamUrl) {
-    return jsonResponse(
-      {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32000, message: "UPSTREAM_MCP_URL is not configured" },
-      },
-      502
-    );
-  }
-
-  const fetcher = env?.UPSTREAM_FETCH || fetch;
-  const upstreamRes = await fetcher(upstreamUrl, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...(request.headers.get("authorization")
-        ? { authorization: request.headers.get("authorization") }
-        : {}),
-      "mcp-session-id": sessionId,
-    },
-    body: decision.forwardLine,
-  });
-  const upstreamText = await upstreamRes.text();
-  const mediated = mediator.handleServerLine(upstreamText);
-  return new Response(mediated, {
-    status: upstreamRes.status,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
 }
 
 /**
  * Create a Cloudflare Durable Object class persisting Cowrie MCP session state
- * (tainted CIDs + virtualized `COWR` frames) across global V8 isolate evictions & hibernation.
+ * (tainted CIDs, spent nonces, pinned tools hash, and opt-in virtualized `COWR` frames)
+ * across global V8 isolate evictions & hibernation.
  */
 export function createCowrieSessionDO(wasmSource) {
   let sharedCwPromise = null;
@@ -245,64 +250,54 @@ export function createCowrieSessionDO(wasmSource) {
       const cw = await getWasm();
       const sessionId = request.headers.get("mcp-session-id") || "default";
       const destination = new URL(request.url).origin;
-      const m = await this._ensureHydrated(cw, sessionId, destination);
-      const response = await runMediatedMcpRequest(m, request, this.env, sessionId);
-      await this._persistState();
-      return response;
+      const run = async () => {
+        const m = await this._ensureHydrated(cw, sessionId, destination);
+        const prevSpent = m.spentNonces.size;
+        const prevTainted = m.taintedContextCids.size;
+        try {
+          return await runMediatedMcpRequest(m, request, this.env, sessionId, async () => {
+            if (m.spentNonces.size !== prevSpent || m.taintedContextCids.size !== prevTainted) {
+              await this._persistState();
+            }
+          });
+        } finally {
+          await this._persistState();
+        }
+      };
+      if (this.state && typeof this.state.blockConcurrencyWhile === "function") {
+        return this.state.blockConcurrencyWhile(run);
+      }
+      return run();
     }
   };
 }
 
 /**
  * Build a Cloudflare Worker handler bound to a `WebAssembly.Module` or raw WASM bytes.
- * When `env.COWRIE_MCP_SESSION` Durable Object binding is present, `/mcp` routes each
- * `mcp-session-id` to its dedicated `CowrieMcpSessionDO` instance.
+ * `/mcp` strictly requires a Durable Object binding (`env.COWRIE_MCP_SESSION` or
+ * `env.COWRIE_SESSION`) and fails closed with HTTP 503 if absent.
  */
 export function createCowrieWorker(wasmSource) {
   let cwPromise = null;
-  const sessions = new Map();
-  let statelessVerifier = null;
-  const verifierSecret = new Uint8Array(32);
-  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
-    crypto.getRandomValues(verifierSecret);
-  } else {
-    verifierSecret.fill(0x5a);
-  }
 
   async function getWasm() {
     if (!cwPromise) cwPromise = instantiateCowrieWasm(wasmSource);
     return cwPromise;
   }
 
-  function getMemoryMediator(cw, env, sessionId, destination) {
-    const key = sessionId || "default";
-    let m = sessions.get(key);
-    if (!m) {
-      if (sessions.size > 256) {
-        const oldest = sessions.keys().next().value;
-        sessions.delete(oldest);
-      }
-      m = new CowrieMcpMediator(cw, buildMediatorOptions(env, key, destination));
-      sessions.set(key, m);
-    }
-    return m;
-  }
-
   return {
     async fetch(request, env = {}, _ctx = undefined) {
       const url = new URL(request.url);
       const cw = await getWasm();
-      if (!statelessVerifier) {
-        statelessVerifier = new StatelessChallengeVerifier(cw, verifierSecret);
-      }
+      const sessionBinding = resolveSessionDOBinding(env);
 
       if (request.method === "GET" && url.pathname === "/health") {
         return jsonResponse({
           ok: true,
           engine: "cowrie_core.wasm",
-          version: "1.3.0",
+          version: "2.0.0",
           zero_imports: true,
-          durable_objects: Boolean(env?.COWRIE_MCP_SESSION),
+          durable_objects: Boolean(sessionBinding),
         });
       }
 
@@ -351,61 +346,24 @@ export function createCowrieWorker(wasmSource) {
         }
       }
 
-      if (request.method === "POST" && url.pathname === "/v1/declassify/challenge") {
-        try {
-          const body = await request.json();
-          const now = body.now_unix ?? Math.floor(Date.now() / 1000);
-          const chal = statelessVerifier.issueChallenge(
-            body.tool,
-            body.args ?? {},
-            body.destination || url.origin,
-            body.session_id || "default",
-            now,
-            body.ttl_secs ?? 60
-          );
-          return jsonResponse({ ok: true, challenge: chal });
-        } catch (err) {
-          return jsonResponse({ ok: false, error: err.message }, 400);
-        }
-      }
-
-      if (request.method === "POST" && url.pathname === "/v1/declassify/verify") {
-        try {
-          const body = await request.json();
-          const token = body.token || body;
-          if (!token || token.version !== 2) {
-            return jsonResponse({ ok: false, valid: false, error: "ERR_V1_DOWNGRADE_REJECTED" }, 400);
-          }
-          const pkHex = body.pubkey || env?.COWRIE_OWNER_PUBKEY || "";
-          const now = body.now_unix ?? Math.floor(Date.now() / 1000);
-          const opts = {
-            expectedTargetCid34: fromHex(body.expected_cid || token.cid),
-            expectedAction: body.expected_action || token.action,
-            expectedToolName: body.expected_tool || token.tool,
-            expectedArgs: body.expected_args ?? {},
-            expectedDestination: body.expected_destination || token.destination,
-            expectedSessionId: body.expected_session_id || token.session_id,
-            nowUnixSecs: now,
-            maxTtlSecs: body.max_ttl_secs ?? 300,
-          };
-          const valid = body.use_challenge === false
-            ? cw.verifyCapabilityV2(fromHex(pkHex), token, opts)
-            : statelessVerifier.verifyAndConsume(fromHex(pkHex), token, opts);
-          return jsonResponse({ ok: true, valid });
-        } catch (err) {
-          return jsonResponse({ ok: false, valid: false, error: err.message }, 400);
-        }
-      }
-
       if (request.method === "POST" && url.pathname === "/mcp") {
-        const sessionId = request.headers.get("mcp-session-id") || "default";
-        if (env?.COWRIE_MCP_SESSION) {
-          const doId = env.COWRIE_MCP_SESSION.idFromName(sessionId);
-          const stub = env.COWRIE_MCP_SESSION.get(doId);
-          return stub.fetch(request);
+        if (!sessionBinding) {
+          return jsonResponse(
+            {
+              jsonrpc: "2.0",
+              id: null,
+              error: {
+                code: -32000,
+                message: "ERR_DURABLE_OBJECT_REQUIRED: configure COWRIE_MCP_SESSION (or COWRIE_SESSION) Durable Object binding",
+              },
+            },
+            503
+          );
         }
-        const mediator = getMemoryMediator(cw, env, sessionId, url.origin);
-        return runMediatedMcpRequest(mediator, request, env, sessionId);
+        const sessionId = request.headers.get("mcp-session-id") || "default";
+        const doId = sessionBinding.idFromName(sessionId);
+        const stub = sessionBinding.get(doId);
+        return stub.fetch(request);
       }
 
       return jsonResponse({ error: "Not found" }, 404);

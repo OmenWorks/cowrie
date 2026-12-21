@@ -20,16 +20,35 @@ extern "C" {
 #define COWRIE_EPI_DERIVED         0x02
 #define COWRIE_EPI_ESTIMATED       0x03
 
-/* StatePage KV quantization / SSM dtype tags */
+/* StatePage KV quantization / SSM dtype tags (matches SPEC.md §3.3) */
 #define COWRIE_KV_FP16             0
 #define COWRIE_KV_Q4_0             1
 #define COWRIE_KV_Q8_0             2
 #define COWRIE_KV_F32              3
+#define COWRIE_KV_BF16             10
+#define COWRIE_KV_U8               11
+#define COWRIE_KV_FP8_E4M3         12
+#define COWRIE_KV_FP8_E5M2         13
+#define COWRIE_KV_OTHER            14
+
 #define COWRIE_SSM_FP16            0
 #define COWRIE_SSM_BF16            1
 #define COWRIE_SSM_FP32            2
+#define COWRIE_SSM_NONE_PURE_ATTN  3
+#define COWRIE_SSM_Q8_0_SPLIT      4
+#define COWRIE_SSM_HYBRID_Q8       5
 
-/* Plane B lens tiers & Plane D action codes (`COWRIE_DECLASSIFY_V1`) */
+/* CWSP v2 (layout_ver = 2) Lifetime I Tier-2 Minsky Hibernation geometry & taint flags */
+#define COWRIE_CWSP_GEOM_FOLD_GLOBAL_KV 0x0001u
+#define COWRIE_CWSP_GEOM_SWA_RING       0x0002u
+#define COWRIE_CWSP_GEOM_HAS_TAINT_ROOT 0x0004u
+
+/* Two-Level Physical Quarantine verdicts (FrameTaintScope) */
+#define COWRIE_QUARANTINE_PROPAGATED            0
+#define COWRIE_QUARANTINE_LEVEL1_ATTENTION      1
+#define COWRIE_QUARANTINE_LEVEL2_NON_INTERFERENCE 2
+
+/* Plane B lens tiers & Plane D action codes (`COWRIE_CAP_V2`) */
 #define COWRIE_LENS_R0             0
 #define COWRIE_LENS_R1             1
 #define COWRIE_LENS_R2             2
@@ -40,23 +59,17 @@ extern "C" {
 #define COWRIE_ACT_FS_WRITE        3
 #define COWRIE_ACT_NET_EXFIL       4
 
+#ifndef COWRIE_BUF_DEFINED
+#define COWRIE_BUF_DEFINED
 typedef struct CowrieBuf {
     uint8_t* data;
     size_t   len;
     size_t   cap;
 } CowrieBuf;
+#endif
 
 typedef struct CowrieStatePageHandle CowrieStatePageHandle;
-typedef struct CowrieIvfHandle       CowrieIvfHandle;
 typedef struct CowrieWalHandle       CowrieWalHandle;
-typedef struct CowrieZonedHandle     CowrieZonedHandle;
-
-typedef struct CowrieIvfHit {
-    uint32_t orig_id;
-    float    score;
-    float    conf;
-    uint8_t  auth;
-} CowrieIvfHit;
 
 uint8_t*    cowrie_wasm_alloc(size_t len);
 void        cowrie_wasm_free(uint8_t* data, size_t len);
@@ -93,21 +106,11 @@ uint8_t cowrie_propagate_authority(uint8_t base_auth, const uint8_t* parent_auth
 uint8_t cowrie_is_tainted(uint8_t authority);
 int     cowrie_sha256_hex(const uint8_t* data, size_t len, char* out_hex_65);
 
-/* Unified sub-ms strided model fingerprinter (file_size + 64 x 64 KiB windows across full weights) */
+/* Model fingerprinting: fast non-crypto strided cache key vs 100% full-file cached cryptographic SHA-256 */
 int     cowrie_model_fingerprint(const char* path_cstr, char* out_hex_65);
+int     cowrie_model_fingerprint_full(const char* path_cstr, char* out_hex_65);
 
-/* Plane C Profile A: 16 KB-aligned Hybrid SSM+KV StatePages (atomic O_EXCL 0600 + zero-copy mmap) */
-int cowrie_statepage_save(
-    const char*    path_cstr,
-    const char*    model_sha_cstr,
-    const char*    doc_cid_cstr,
-    uint32_t       ctx_tokens,
-    uint8_t        kv_quant,
-    uint8_t        ssm_dtype,
-    const uint8_t* state_data,
-    size_t         state_len
-);
-
+/* Plane C Lifetime I: 16 KB-aligned Hybrid SSM+KV StatePages (CWSP v1 & v2, atomic O_EXCL 0600 + zero-copy mmap) */
 int cowrie_statepage_save_ext(
     const char*    path_cstr,
     const char*    model_sha_cstr,
@@ -135,31 +138,31 @@ int cowrie_statepage_save_ext_opts(
     uint8_t        durable
 );
 
-int cowrie_statepage_open(
-    const char*             path_cstr,
-    const char*             expected_model_sha_cstr,
-    uint8_t                 verify_hash,
-    CowrieStatePageHandle** out_handle
+int cowrie_statepage_save_v2(
+    const char*    path_cstr,
+    const char*    model_sha_64,
+    const char*    doc_cid_64,
+    const char*    runtime_id,
+    uint32_t       ctx_tokens,
+    uint8_t        kv_quant,
+    uint8_t        ssm_dtype,
+    uint16_t       geom_flags,
+    uint8_t        kv_shared_layers,
+    uint32_t       swa_kv_cap_tokens,
+    const uint8_t* taint_root_32_opt,
+    const uint8_t* state_bytes,
+    size_t         state_len,
+    uint8_t        durable
 );
 
-/* Open StatePage enforcing both model_sha AND kv_quant (-1 to accept any kv_quant). */
-int cowrie_statepage_open_checked(
-    const char*             path_cstr,
-    const char*             expected_model_sha_cstr,
-    int                     expected_kv_quant,
-    uint8_t                 verify_hash,
-    CowrieStatePageHandle** out_handle
-);
-
-/* Open StatePage enforcing model_sha, runtime_id, kv_quant (-1=any), ssm_dtype (-1=any), ownership, and HMAC/Merkle. */
-int cowrie_statepage_open_full(
-    const char*             path_cstr,
-    const char*             expected_model_sha_cstr,
-    const char*             expected_runtime_id_cstr,
-    int                     expected_kv_quant,
-    int                     expected_ssm_dtype,
-    uint8_t                 verify_hash,
-    CowrieStatePageHandle** out_handle
+int cowrie_statepage_meta_v2(
+    const void* handle,
+    uint16_t*   out_layout_ver,
+    uint16_t*   out_geom_flags,
+    uint8_t*    out_kv_shared_layers,
+    uint32_t*   out_swa_kv_cap_tokens,
+    uint8_t*    out_has_taint_root,
+    uint8_t*    out_taint_root_32
 );
 
 /* Open StatePage enforcing model_sha, doc_cid, runtime_id, kv_quant (-1=any), ssm_dtype (-1=any), ownership, and HMAC/Merkle. */
@@ -199,21 +202,37 @@ const char*    cowrie_statepage_state_sha(const CowrieStatePageHandle* handle);
 void           cowrie_statepage_close(CowrieStatePageHandle* handle);
 uint8_t        cowrie_has_shani(void);
 
-/* Plane C Profile B: Co-located 16 KB IVF-INT8 (`CWIV`) out-of-core SIMD search */
-int cowrie_ivf_open(const char* path_cstr, CowrieIvfHandle** out_handle);
-int cowrie_ivf_search_trusted(
-    const CowrieIvfHandle* handle,
-    const int8_t*          query_i8,
-    size_t                 query_dim,
-    size_t                 nprobe,
-    size_t                 top_k,
-    float                  conf_thresh,
-    CowrieIvfHit*          out_hits,
-    size_t                 max_hits,
-    size_t*                out_hit_count,
-    size_t*                out_bytes_read
+/* Plane C Lifetime III: Read-only CWRF (flags=0) NVMe Adapter Pack Verifier */
+int cowrie_adapter_pack_verify_file(
+    const char* path_cstr,
+    const char* expected_base_model_sha_64,
+    uint8_t*    out_merkle_root_34,
+    uint32_t*   out_tensor_count
 );
-void cowrie_ivf_close(CowrieIvfHandle* handle);
+
+/* Plane D: Two-Level Physical Quarantine (`FrameTaintScope`, native + WASM) */
+void*   cowrie_frame_taint_new(void);
+void    cowrie_frame_taint_free(void* handle);
+int     cowrie_frame_taint_push(void* handle);
+int     cowrie_frame_taint_record_cid(void* handle, const uint8_t* cid_34);
+int     cowrie_frame_taint_pop(
+    void*    handle,
+    uint8_t  cap_empty,
+    uint8_t  regs_clean,
+    uint8_t  world_clean,
+    uint8_t  budget_isolated,
+    uint8_t  handle_opaque,
+    uint8_t* out_verdict
+);
+int     cowrie_frame_taint_commit(void* handle);
+uint8_t cowrie_frame_taint_is_tainted(const void* handle);
+int     cowrie_frame_taint_live_root(const void* handle, uint8_t* out_root_32, uint8_t* out_root_cid_34);
+size_t  cowrie_frame_taint_history_len(const void* handle);
+
+/* Plane D: Durable `CWNL0002` Single-Use Nonce Ledger (O_NOFOLLOW 0600 flock) */
+int  cowrie_nonce_ledger_open(const char* path_cstr, uint64_t now_unix, void** out_handle);
+int  cowrie_nonce_ledger_consume(void* handle, const uint8_t* nonce_16, uint64_t expiry_unix, uint64_t now_unix);
+void cowrie_nonce_ledger_close(void* handle);
 
 /* Plane D: RFC 8032 Ed25519 Capability Tokens V2 (`COWRIE_CAP_V2`) + offline EvidenceBundle verifier */
 int cowrie_ed25519_pubkey(const uint8_t* seed_32, uint8_t* out_pubkey_32);
@@ -249,6 +268,8 @@ int cowrie_cap_v2_sign(
     const uint8_t* nonce_16,
     uint8_t*       out_sig_64
 );
+/* Stateless signature + TTL verification ONLY: does NOT track or burn `nonce_16` against a
+ * replay ledger. Callers MUST enforce single-use `CWNL0002` nonce consumption separately. */
 int cowrie_cap_v2_verify(
     const uint8_t* pubkey_32,
     const uint8_t* target_cid_34,
@@ -267,50 +288,9 @@ int cowrie_cap_v2_verify(
     uint64_t       now_unix_secs,
     uint64_t       max_ttl_secs
 );
-int cowrie_declassify_sign(
-    const uint8_t* seed_32,
-    const uint8_t* target_cid_34,
-    uint8_t        action_code,
-    uint64_t       expiry_unix_secs,
-    uint8_t*       out_sig_64
-);
-int cowrie_declassify_verify(
-    const uint8_t* pubkey_32,
-    const uint8_t* target_cid_34,
-    uint8_t        action_code,
-    uint64_t       expiry_unix_secs,
-    const uint8_t* sig_64,
-    uint64_t       now_unix_secs
-);
 
-/* Carbon Autonomy Leases (`COWRIE_LEASE_V1`) */
-int cowrie_lease_v1_sign_json(
-    const uint8_t* seed_32,
-    const uint8_t* high_risk_seed_32_or_null,
-    const uint8_t* spec_json_utf8,
-    size_t         spec_json_len,
-    CowrieBuf*     out_json
-);
-int cowrie_lease_v1_verify_json(
-    const uint8_t* lease_pubkey_32,
-    const uint8_t* high_risk_pubkey_32_or_null,
-    const uint8_t* lease_json_utf8,
-    size_t         lease_json_len,
-    const uint8_t* expected_subject_utf8,
-    size_t         expected_subject_len,
-    uint64_t       now_unix_secs
-);
-int cowrie_lease_check_path(
-    const uint8_t* workspace_root_utf8,
-    size_t         workspace_root_len,
-    const uint8_t* raw_path_utf8,
-    size_t         raw_path_len,
-    const uint8_t* denied_globs_json_utf8,
-    size_t         denied_globs_json_len,
-    CowrieBuf*     out_json
-);
-
-/* Streaming Hash-Chained Framed WAL (`.cwwal`) & Compaction */
+/* Streaming Hash-Chained Framed WAL (`.cwwal`) & Compaction
+ * NOTE: `CowrieWalHandle` is not thread-safe; callers must synchronize concurrent mutation and reads. */
 int    cowrie_wal_open(const char* path_cstr, uint8_t recover_torn_tail, CowrieWalHandle** out_handle);
 int    cowrie_wal_append_frame(CowrieWalHandle* handle, const uint8_t* frame_data, size_t frame_len, uint8_t fsync_now, uint64_t* out_seq, uint8_t* out_cid_34);
 int    cowrie_wal_append_tombstone(CowrieWalHandle* handle, const uint8_t* cid_34, uint8_t fsync_now, uint64_t* out_seq);
@@ -319,20 +299,6 @@ size_t cowrie_wal_live_len(const CowrieWalHandle* handle);
 int    cowrie_wal_live_frame_at(const CowrieWalHandle* handle, size_t idx, CowrieBuf* out_buf);
 int    cowrie_wal_compact_shard(const CowrieWalHandle* handle, const char* out_shard_path_cstr, uint8_t* out_root_34);
 void   cowrie_wal_close(CowrieWalHandle* handle);
-
-/* Plane D: 16 KB Page-Targeted Zone-Map Shards (`CWZM`) */
-typedef struct {
-    int64_t        primary_key;
-    int64_t        secondary_val;
-    const uint8_t* frame_data;
-    size_t         frame_len;
-} CowrieZonedInput;
-
-int  cowrie_zoned_write(const char* path_cstr, const CowrieZonedInput* inputs, size_t count, uint64_t* out_total_bytes, uint32_t* out_page_count, uint8_t* out_root_34);
-int  cowrie_zoned_open(const char* path_cstr, CowrieZonedHandle** out_handle);
-int  cowrie_zoned_query_keys(const CowrieZonedHandle* handle, int64_t lo, int64_t hi, uint8_t trusted_only, uint8_t verify_merkle, size_t* out_hit_count, size_t* out_bytes_read);
-int  cowrie_zoned_query_secondary(const CowrieZonedHandle* handle, int64_t lo, int64_t hi, uint8_t trusted_only, uint8_t verify_merkle, size_t* out_hit_count, size_t* out_bytes_read);
-void cowrie_zoned_close(CowrieZonedHandle* handle);
 
 #ifdef __cplusplus
 }

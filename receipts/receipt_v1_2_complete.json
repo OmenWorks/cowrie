@@ -4,7 +4,7 @@
   "workstation": {
     "cpu": "AMD Ryzen 7 7700X (SHA-NI + AVX2)",
     "gpu": "NVIDIA GeForce RTX 3090 (24 GiB, PCIe Gen4 x16, CUDA 13.1)",
-    "nvme": "/dev/nvme1n1p3 (/home/omen/.cache, btrfs on physical NVMe)",
+    "nvme": "/dev/nvme1n1p3 (~/.cache, btrfs on physical NVMe)",
     "cufile_gds_probe": "libcufile.so.1.16.0 present; nvidia_fs kernel module absent & GeForce consumer BAR1 P2P disabled in driver -> optimal RTX 3090 path is 16 KB O_DIRECT + cudaHostAlloc double-buffered dual-stream cudaMemcpyAsync"
   },
   "core_build": {

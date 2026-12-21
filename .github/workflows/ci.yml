@@ -7,11 +7,7 @@ on:
 
 env:
   CARGO_TARGET_DIR: /tmp/cowrie-cargo-target
-  # The Bend kernel artifact is committed at harness/kernel/ with provenance
-  # (PROVENANCE.json) and verified nightly by `make kernel-verify`, which
-  # recompiles from formal/CowrieKernel.bend and compares sha256. The PR gate
-  # runs all four oracles against the committed artifact.
-  HARNESS_ORACLES: rust,py,wasm,bend
+  HARNESS_ORACLES: rust,py,wasm
 
 jobs:
   verify:
@@ -27,7 +23,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Rust tests & native build
+      - name: Rust tests & native workspace build (cowrie-core + cowrie-lease + cowrie-cli)
         run: make test && make build
       - name: C-ABI & pure-Python oracle conformance
         run: make conformance
@@ -35,13 +31,19 @@ jobs:
         run: make wasm
       - name: Ecosystem connectors, Cloudflare Workers & adversarial/legacy suites
         run: make connectors && make adversarial-legacy
-      - name: Security V2 adversarial suite, vLLM Profile E/C unit gates & offline verify-bundle tests
+      - name: Security V2 adversarial suite, Carbon regressions, Autonomy Leases, vLLM Profile E/C unit gates & offline verify-bundle tests
+        env:
+          COWRIE_LIB_PATH: /tmp/cowrie-cargo-target/release/libcowrie_core.so
+          COWRIE_LEASE_LIB: /tmp/cowrie-cargo-target/release/libcowrie_lease.so
         run: |
           python3 tests/test_invariants_lint.py
-          COWRIE_LIB_PATH=/tmp/cowrie-cargo-target/release/libcowrie_core.so python3 tests/test_security_v1_3_adversarial.py
-          COWRIE_LIB_PATH=/tmp/cowrie-cargo-target/release/libcowrie_core.so python3 tests/test_evidence_bundle.py
+          python3 tests/test_v2_primitives.py
+          python3 tests/test_security_v1_3_adversarial.py
+          python3 tests/test_carbon_audit_regressions.py
+          python3 tests/test_autonomy_leases.py
+          python3 tests/test_evidence_bundle.py
           python3 -m pip install --quiet numpy
-          COWRIE_LIB_PATH=/tmp/cowrie-cargo-target/release/libcowrie_core.so python3 tests/test_vllm_kv_connector_unit.py
+          python3 tests/test_vllm_kv_connector_unit.py
       - name: Build & smoke-test self-contained Python wheel
         run: |
           python3 -m pip install --upgrade setuptools wheel
@@ -49,7 +51,7 @@ jobs:
           python3 -m venv /tmp/wheel-venv
           /tmp/wheel-venv/bin/pip install /tmp/cowrie-dist/*.whl
           /tmp/wheel-venv/bin/cowrie --version
-          /tmp/wheel-venv/bin/python -c "import cowrie; from cowrie import evidence, profiles; from cowrie.integrations.langgraph import CowrieLangGraphGuard; print(cowrie.__version__, cowrie.alpha_handle(cowrie.verify_frame(cowrie.encode_json({'ok':1}))['cid']))"
+          /tmp/wheel-venv/bin/python -c "import pathlib, cowrie; from cowrie import evidence, profiles; from cowrie.integrations.langgraph import CowrieLangGraphGuard; pkg = pathlib.Path(cowrie.__file__).parent; assert (pkg / 'libcowrie_core.so').is_file() and (pkg / 'libcowrie_lease.so').is_file(); print(cowrie.__version__, cowrie.alpha_handle(cowrie.verify_frame(cowrie.encode_json({'ok':1}))['cid']))"
 
   adversarial:
     runs-on: ubuntu-latest

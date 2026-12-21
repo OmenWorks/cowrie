@@ -58,7 +58,6 @@ class CowrieMemoryStore:
         nonce_ledger_path: Optional[str] = None,
         max_cap_ttl_secs: int = cowrie.DEFAULT_MAX_CAP_TTL_SECS,
         allow_secret_paths: Sequence[str] = (),
-        stateless_verifier: Optional[cowrie.StatelessChallengeVerifier] = None,
     ):
         self.persist_dir = Path(persist_dir) if persist_dir else None
         pk_env = owner_pubkey_hex or os.environ.get("COWRIE_OWNER_PUBKEY", "")
@@ -69,7 +68,6 @@ class CowrieMemoryStore:
         self.destination = str(destination or "local-store")
         self.max_cap_ttl_secs = int(max_cap_ttl_secs)
         self.allow_secret_paths: List[str] = [str(p) for p in allow_secret_paths]
-        self._stateless_verifier = stateless_verifier
         self._lock = threading.RLock()
         self._by_cid: Dict[str, MemoryRecord] = {}
         self._by_handle: Dict[str, List[MemoryRecord]] = {}
@@ -252,7 +250,6 @@ class CowrieMemoryStore:
         owner_pubkey: Optional[bytes],
         now_unix: int,
         batch_nonces: set[bytes],
-        stateless_verifier: Optional[cowrie.StatelessChallengeVerifier],
     ) -> Optional[tuple[bytes, int]]:
         if owner_pubkey is None or len(owner_pubkey) != 32 or action not in cowrie.ACTION_CODES:
             return None
@@ -265,7 +262,16 @@ class CowrieMemoryStore:
         for tok in declassify_tokens:
             if not isinstance(tok, dict) or tok.get("version") != 2:
                 continue
-            if str(tok.get("cid", "")).lower() != cid_hex:
+            tok_cid_str = str(tok.get("cid", "")).lower()
+            tok_root_str = str(tok.get("session_taint_root", "")).lower()
+            if tok_root_str:
+                if len(tok_root_str) != 64:
+                    continue
+                derived = "5320" + tok_root_str
+                if tok_cid_str and tok_cid_str != derived:
+                    continue
+                tok_cid_str = derived
+            if tok_cid_str != cid_hex:
                 continue
             try:
                 nonce_b = bytes.fromhex(str(tok.get("nonce", "")))
@@ -274,23 +280,9 @@ class CowrieMemoryStore:
                 continue
             if len(nonce_b) != 16:
                 continue
-            if stateless_verifier is not None:
-                ok = stateless_verifier.verify_and_consume(
-                    owner_pubkey,
-                    tok,
-                    expected_target_cid_34=cid_b,
-                    expected_action=action,
-                    expected_tool_name=tool_name,
-                    expected_args=args_hash,
-                    expected_destination=destination,
-                    expected_session_id=session_id,
-                    now_unix=now_unix,
-                    max_ttl_secs=self.max_cap_ttl_secs,
-                )
-                if ok:
-                    return (nonce_b, exp)
-                continue
-            if self._nonce_ledger.contains(nonce_b) or nonce_b in batch_nonces:
+            if nonce_b in batch_nonces or (
+                self._nonce_ledger.path is None and self._nonce_ledger.contains(nonce_b)
+            ):
                 continue
             if cowrie.verify_capability_v2(
                 owner_pubkey,
@@ -320,7 +312,6 @@ class CowrieMemoryStore:
         tool_args: Any = None,
         destination: Optional[str] = None,
         session_id: Optional[str] = None,
-        stateless_verifier: Optional[cowrie.StatelessChallengeVerifier] = None,
     ) -> Dict[str, Any]:
         privileged = action in PRIVILEGED_ACTIONS or action not in ("read_only", "read_only_safe", "search")
         # Secret-path read blocking even for read_only actions unless explicitly allow-listed
@@ -339,23 +330,16 @@ class CowrieMemoryStore:
                     "tainted_source": sec_hit,
                 }
 
-        # Server-pinned key ALWAYS takes precedence; caller-supplied pubkey cannot override configured trust anchor!
-        if self.owner_pubkey is not None:
-            pk = self.owner_pubkey
-        elif owner_pubkey_hex and len(owner_pubkey_hex) == 64:
-            try:
-                pk = bytes.fromhex(owner_pubkey_hex)
-            except ValueError:
-                pk = None
-        else:
-            pk = None
+        # Strictly pin verification to the server/store-configured trust anchor (`self.owner_pubkey`).
+        # Caller-supplied `owner_pubkey_hex` is never accepted as a trust anchor (even when unset -> fail closed).
+        _ = owner_pubkey_hex
+        pk = self.owner_pubkey
 
         effective_override = bool(owner_override and self._allow_unsigned_override)
         now_ts = int(time.time()) if now_unix is None else int(now_unix)
         eff_tool = tool_name or action
         eff_dest = destination or self.destination
         eff_sess = session_id or self.session_id
-        sv = stateless_verifier if stateless_verifier is not None else self._stateless_verifier
         try:
             args_hash = cowrie.canonical_args_hash({} if tool_args is None else tool_args)
         except cowrie.CowrieError:
@@ -382,40 +366,65 @@ class CowrieMemoryStore:
             if privileged and len(arg_ids) == 0:
                 tainted_src = "<empty_lineage>"
             else:
+                resolved_recs: List[tuple[str, MemoryRecord]] = []
                 for aid in arg_ids:
                     rec = self.resolve(aid)
                     if rec is None:
                         tainted_src = aid
                         break
-                    if rec.tainted:
-                        if privileged:
-                            matched = self._match_v2_token_locked(
-                                rec.cid_hex,
-                                action,
-                                eff_tool,
-                                args_hash,
-                                eff_dest,
-                                eff_sess,
-                                declassify_tokens,
-                                pk,
-                                now_ts,
-                                batch_nonces,
-                                sv,
-                            )
-                            if matched is not None:
-                                batch_nonces.add(matched[0])
-                                to_consume.append(matched)
-                                declassified_count += 1
-                            else:
-                                tainted_src = aid
-                                break
-                        else:
-                            tainted_src = aid
-                            break
+                    resolved_recs.append((aid, rec))
 
-            if privileged and tainted_src is None and not effective_override and sv is None:
+                if tainted_src is None:
+                    tainted_recs = [(aid, rec) for aid, rec in resolved_recs if rec.tainted]
+                    if tainted_recs and not privileged:
+                        tainted_src = tainted_recs[0][0]
+                    elif tainted_recs and privileged:
+                        # Fast-path O(1): single V2 token bound to the exact session taint root (`COWRIE_TAINT_SET_V1`)
+                        root_cid_hex = cowrie.session_taint_root_cid([rec.cid_hex for _, rec in tainted_recs]).hex()
+                        root_matched = self._match_v2_token_locked(
+                            root_cid_hex,
+                            action,
+                            eff_tool,
+                            args_hash,
+                            eff_dest,
+                            eff_sess,
+                            declassify_tokens,
+                            pk,
+                            now_ts,
+                            batch_nonces,
+                        )
+                        if root_matched is not None:
+                            batch_nonces.add(root_matched[0])
+                            to_consume.append(root_matched)
+                            declassified_count = len(tainted_recs)
+                        else:
+                            for aid, rec in tainted_recs:
+                                matched = self._match_v2_token_locked(
+                                    rec.cid_hex,
+                                    action,
+                                    eff_tool,
+                                    args_hash,
+                                    eff_dest,
+                                    eff_sess,
+                                    declassify_tokens,
+                                    pk,
+                                    now_ts,
+                                    batch_nonces,
+                                )
+                                if matched is not None:
+                                    batch_nonces.add(matched[0])
+                                    to_consume.append(matched)
+                                    declassified_count += 1
+                                else:
+                                    tainted_src = aid
+                                    break
+
+            if privileged and tainted_src is None and not effective_override:
                 for nonce_b, exp in to_consume:
-                    self._nonce_ledger.consume(nonce_b, exp)
+                    if not self._nonce_ledger.try_consume(nonce_b, exp, now_ts):
+                        tainted_src = "<replayed_nonce>"
+                        declassified_count = 0
+                        break
 
             allowed = (not privileged) or effective_override or (tainted_src is None)
             if not allowed:

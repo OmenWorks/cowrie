@@ -38,10 +38,3 @@ path = "fuzz_targets/statepage.rs"
 test = false
 doc = false
 bench = false
-
-[[bin]]
-name = "ivf"
-path = "fuzz_targets/ivf.rs"
-test = false
-doc = false
-bench = false

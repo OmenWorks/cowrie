@@ -108,7 +108,10 @@ async function main() {
   for (let i = 0; i < iters; i++) cw.verifyFrame(f1);
   const wasmVerifyNs = ((performance.now() - tVer0) * 1e6) / iters;
 
-  // 5. Sticky 0x80 Taint & RFC 8032 Ed25519 Declassification in WASM
+  // 5. Sticky 0x80 Taint & RFC 8032 Ed25519 Capability V2 in WASM (V1 declassify_* removed)
+  if (cw.exports.cowrie_declassify_sign !== undefined || cw.exports.cowrie_declassify_verify !== undefined) {
+    throw new Error("Legacy V1 cowrie_declassify_{sign,verify} must be removed from WASM exports");
+  }
   const hop1 = cw.propagateAuthority(AUTH_MODEL_SYNTH, [AUTH_UNTRUSTED_EXT, AUTH_VERIFIED_TOOL]);
   if (!cw.isTainted(hop1)) throw new Error("Taint propagation failed in WASM");
 
@@ -118,12 +121,36 @@ async function main() {
     throw new Error("RFC 8032 pubkey mismatch in WASM");
   }
   const cid34 = cw.verifyFrame(f1).cid;
-  const sig = cw.signDeclassification(seed, cid34, "shell_exec", 2000000000);
-  if (!cw.verifyDeclassification(pk, cid34, "shell_exec", 2000000000, sig, 1900000000)) {
-    throw new Error("Valid Ed25519 declassification failed in WASM");
+  const nonce16 = new Uint8Array(16).fill(0x2a);
+  const capV2 = cw.signCapabilityV2(
+    seed, cid34, "shell_exec", "run_shell", { cmd: "uptime" },
+    "local-mcp", "sess-wasm", 1900000000, 1900000180, nonce16
+  );
+  if (
+    !cw.verifyCapabilityV2(pk, capV2, {
+      expectedTargetCid34: cid34,
+      expectedAction: "shell_exec",
+      expectedToolName: "run_shell",
+      expectedArgs: { cmd: "uptime" },
+      expectedDestination: "local-mcp",
+      expectedSessionId: "sess-wasm",
+      nowUnixSecs: 1900000010,
+    })
+  ) {
+    throw new Error("Valid Ed25519 Capability V2 failed in WASM");
   }
-  if (cw.verifyDeclassification(pk, cid34, "fs_write", 2000000000, sig, 1900000000)) {
-    throw new Error("Wrong-action Ed25519 replay accepted in WASM");
+  if (
+    cw.verifyCapabilityV2(pk, capV2, {
+      expectedTargetCid34: cid34,
+      expectedAction: "fs_write",
+      expectedToolName: "run_shell",
+      expectedArgs: { cmd: "uptime" },
+      expectedDestination: "local-mcp",
+      expectedSessionId: "sess-wasm",
+      nowUnixSecs: 1900000010,
+    })
+  ) {
+    throw new Error("Wrong-action Ed25519 Capability V2 replay accepted in WASM");
   }
 
   // 6. Swarm-audit security regression tests in WASM
@@ -135,21 +162,44 @@ async function main() {
   ];
   const forgedSig = new Uint8Array(64);
   forgedSig[0] = 1; // R = identity, S = 0
+  const forgedCap = { ...capV2, sig: toHex(forgedSig) };
   for (const tpk of torsionPks) {
-    if (cw.verifyDeclassification(tpk, cid34, "shell_exec", 2000000000, forgedSig, 1900000000)) {
+    if (
+      cw.verifyCapabilityV2(tpk, forgedCap, {
+        expectedTargetCid34: cid34,
+        expectedAction: "shell_exec",
+        expectedToolName: "run_shell",
+        expectedArgs: { cmd: "uptime" },
+        expectedDestination: "local-mcp",
+        expectedSessionId: "sess-wasm",
+        nowUnixSecs: 1900000010,
+      })
+    ) {
       throw new Error("Small-order torsion pubkey forged signature accepted in WASM!");
     }
   }
-  // 6b. Strict JS wrapper guards: invalid hex, unknown action, negative expiry must throw!
+  // 6b. Strict JS wrapper guards: invalid hex, unknown action, negative expiry must fail closed!
   let threw = false;
   try { fromHex("zzzz"); } catch { threw = true; }
   if (!threw) throw new Error("fromHex accepted non-hex string");
   threw = false;
-  try { cw.signDeclassification(seed, cid34, "typo_action", 2000000000); } catch { threw = true; }
-  if (!threw) throw new Error("signDeclassification accepted unknown action");
-  threw = false;
-  try { cw.verifyDeclassification(pk, cid34, "shell_exec", -1, sig, 1900000000); } catch { threw = true; }
-  if (!threw) throw new Error("verifyDeclassification accepted negative expiry");
+  try {
+    cw.signCapabilityV2(seed, cid34, "typo_action", "run_shell", {}, "local-mcp", "s", 1900000000, 1900000100, nonce16);
+  } catch { threw = true; }
+  if (!threw) throw new Error("signCapabilityV2 accepted unknown action");
+  if (
+    cw.verifyCapabilityV2(pk, { ...capV2, expiry: -1 }, {
+      expectedTargetCid34: cid34,
+      expectedAction: "shell_exec",
+      expectedToolName: "run_shell",
+      expectedArgs: { cmd: "uptime" },
+      expectedDestination: "local-mcp",
+      expectedSessionId: "sess-wasm",
+      nowUnixSecs: 1900000010,
+    })
+  ) {
+    throw new Error("verifyCapabilityV2 accepted negative expiry");
+  }
 
   // 6c. Duplicate JSON keys & `\u+041` rejected; zero-width `<` & `<|im_end|>` neutralized in R2
   expectErr(() => cw.encodeJson('{"tool":"read","tool":"shell_exec"}'), "ERR_DUPLICATE_KEY");

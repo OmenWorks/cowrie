@@ -1,6 +1,6 @@
 {
   "suite": "cowrie_shani_parallel_merkle_and_split_precision_kv",
-  "model": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+  "model": "~/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
   "ctx_tokens": 13800,
   "x86_shani_enabled": true,
   "hash_mode": "parallel_4mib_rfc6962_merkle_shani",

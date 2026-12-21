@@ -398,8 +398,7 @@ def build_all_256_tags() -> list[dict]:
             derived = apply_ops_py(base_null, ops)
             exp, _ = oracle_expect_plane_a(derived)
             assert exp["code"] == "OK", f"FIXINT tag 0x{tag:02x} failed: {exp}"
-            # Include bend on exact FIXINT boundaries 0x40 (0) and 0xBF (127)
-            oracles = ["rust", "py", "wasm", "bend"] if tag in (0x40, 0xBF) else ["rust", "py", "wasm"]
+            oracles = ["rust", "py", "wasm"]
             note = f"Step 4 all-256-tags inline FIXINT 0x{tag:02x} (value={tag - 0x40})"
         else:
             ops = [{"op": "set", "off": 9, "len": 1, "val": f"{tag:02x}"}]

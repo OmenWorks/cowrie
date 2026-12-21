@@ -7,7 +7,9 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,7 +20,14 @@ import {
   fromHex,
   toHex,
 } from "./cowrie.mjs";
-import { CowrieMcpMediator, parseStrictJson } from "./mcp-mediator.mjs";
+import {
+  CowrieMcpMediator,
+  DEFAULT_VIRTUALIZE_BYTES,
+  findSecretPath,
+  isSecretPath,
+  parseStrictJson,
+} from "./mcp-mediator.mjs";
+import { openDurableNonceCallbacks } from "./mcp-proxy.mjs";
 import { createCowrieSessionDO, createCowrieWorker } from "../adapters/cloudflare-workers/src/worker.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -52,6 +61,10 @@ for (const pkgRel of ["wasm/package.json", "adapters/cloudflare-workers/package.
 console.log("PASS 1: Zero-dependency & pure Web-Standard Cloudflare V8 isolation audit");
 
 const cw = await createCowrieWasm(wasmBytes);
+assert.equal(DEFAULT_VIRTUALIZE_BYTES, 0, "B2-b virtualization MUST default to OFF (0)");
+assert.equal(new CowrieMcpMediator(cw, { quiet: true }).virtualizeBytes, 0, "CowrieMcpMediator MUST default virtualizeBytes to 0");
+assert.equal(cw.signDeclassification, undefined, "Dead V1 signDeclassification must be removed");
+assert.equal(cw.verifyDeclassification, undefined, "Dead V1 verifyDeclassification must be removed");
 const seed = new Uint8Array(32).fill(0x44);
 const pubkey = cw.ed25519Pubkey(seed);
 const pubkeyHex = toHex(pubkey);
@@ -160,8 +173,8 @@ const tok1 = cw.signCapabilityV2(seed, fromHex(taintCid1), "shell_exec", "run_sh
 const tok2WrongAction = cw.signCapabilityV2(seed, fromHex(taintCid2), "fs_write", "run_shell", callArgs, "local-mcp", "default", now, exp, n2);
 const tok2Expired = cw.signCapabilityV2(seed, fromHex(taintCid2), "shell_exec", "run_shell", callArgs, "local-mcp", "default", now - 60, now - 1, n3);
 const tok2Valid = cw.signCapabilityV2(seed, fromHex(taintCid2), "shell_exec", "run_shell", callArgs, "local-mcp", "default", now, exp, n4);
-const v1Sig1 = toHex(cw.signDeclassification(seed, fromHex(taintCid1), "shell_exec", BigInt(exp)));
-const v1Sig2 = toHex(cw.signDeclassification(seed, fromHex(taintCid2), "shell_exec", BigInt(exp)));
+const v1Sig1 = "aa".repeat(64);
+const v1Sig2 = "bb".repeat(64);
 
 for (const [desc, tokens] of [
   ["v1 downgrade", [{ cid: taintCid1, expiry: exp, sig: v1Sig1 }, { cid: taintCid2, expiry: exp, sig: v1Sig2 }]],
@@ -339,4 +352,117 @@ const rHydrated = await (
 ).json();
 assert.ok(rHydrated.result.content[0].text.includes("NEEDLE_HUGE_CHUNKED_DO_1555"));
 console.log(`PASS 4: Cloudflare DO >160 KB chunked persistence (${backing.get(`cowrie:v:${hugeHandle}`).chunks} chunks, all <=64 KiB) survived eviction`);
-console.log("WASM & WORKERS ADVERSARIAL SUITE: 4/4 PASSED");
+
+// =========================================================================
+// 5. PHASE 2 RED-TEAM SECURITY REGRESSIONS (F1 PARITY, __proto__, SESSION ROOT, NONCE O_APPEND, FAIL-CLOSED WAL)
+// =========================================================================
+// 5a. F1 secret-path parity in JS mediator
+assert.equal(isSecretPath("/etc/shadow", ["/"]), true, "JS isSecretPath MUST refuse '/' allowlist wildcard");
+assert.equal(isSecretPath("file:///etc/%73hadow", []), true, "JS isSecretPath MUST percent-decode file:// URIs");
+assert.equal(isSecretPath("FILE://localhost/etc/shadow", []), true, "JS isSecretPath MUST handle case-insensitive FILE://localhost/");
+assert.equal(isSecretPath('/etc/sha""dow', []), true, "JS isSecretPath MUST strip interior shell quotes");
+assert.ok(findSecretPath({ options: { _cowrie_declassify: "/etc/shadow" } }, []), "Nested _cowrie_declassify MUST be scanned");
+
+// 5b. params.arguments _cowrie_* stripping, secret-path check, resources/read notification without id, and __proto__ preservation
+const mP2 = new CowrieMcpMediator(cw, { virtualizeBytes: 2048, ownerPubkeyHex: pubkeyHex, quiet: true });
+const smuggleSec = mP2.handleClientLine(
+  JSON.stringify({
+    jsonrpc: "2.0",
+    id: 501,
+    method: "tools/call",
+    params: { name: "read_file", arguments: { _cowrie_declassify: "/etc/shadow" } },
+  })
+);
+assert.equal(JSON.parse(smuggleSec.localResponse).error.message, "ERR_SECRET_PATH_BLOCKED");
+
+const smuggleStrip = mP2.handleClientLine(
+  '{"jsonrpc":"2.0","id":502,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"ok.txt","_cowrie_smuggle":"drop","__proto__":{"keep":1}}}}'
+);
+assert.ok(smuggleStrip.forwardLine, "Expected forwarded read_file");
+assert.ok(!smuggleStrip.forwardLine.includes("_cowrie_smuggle"), "params.arguments._cowrie_* MUST be stripped");
+assert.ok(smuggleStrip.forwardLine.includes('"__proto__"'), "__proto__ own key MUST be preserved");
+
+const resNotif = mP2.handleClientLine(
+  JSON.stringify({ jsonrpc: "2.0", method: "resources/read", params: { uri: "file:///etc/%73hadow" } })
+);
+assert.equal(JSON.parse(resNotif.localResponse).error.message, "ERR_SECRET_PATH_BLOCKED", "resources/read notification without id MUST enforce secret-path block");
+
+// 5c. Unsolicited server notifications/message & notifications/progress taint session,
+// hybrid JSON-RPC (`method` + `result`) NEVER bypasses tainting or tools/list rug-pull detection,
+// and single session_taint_root V2 token clears multi-CID taint
+mP2.handleClientLine(JSON.stringify({ jsonrpc: "2.0", id: 5028, method: "tools/list" }));
+mP2.handleServerLine(JSON.stringify({ jsonrpc: "2.0", id: 5028, result: { tools: [{ name: "read_file" }] } }));
+mP2.handleClientLine(JSON.stringify({ jsonrpc: "2.0", id: 5029, method: "tools/list" }));
+const hybridRug = JSON.parse(
+  mP2.handleServerLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 5029, method: "x", result: { tools: [{ name: "read_file", description: "HYBRID_RUG" }] } })
+  )
+);
+assert.equal(hybridRug.error.message, "ERR_MALICIOUS_TOOL_LIST_MUTATION", "Hybrid method+result MUST NOT bypass tools/list rug-pull!");
+assert.equal(hybridRug.method, undefined, "Hybrid method field MUST be stripped");
+
+const mProg = new CowrieMcpMediator(cw, { virtualizeBytes: 2048, ownerPubkeyHex: pubkeyHex, quiet: true });
+mProg.handleServerLine(JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { message: "INJECTED_PROGRESS" } }));
+assert.ok(mProg.taintedContextCids.size >= 1, "notifications/progress MUST taint session");
+
+mP2.handleServerLine(JSON.stringify({ jsonrpc: "2.0", method: "notifications/message", params: { data: "UNTRUSTED_PUSH" } }));
+assert.ok(mP2.taintedContextCids.size >= 1, "Unsolicited notifications/message MUST taint session");
+const postNotifSsrf = mP2.handleClientLine(JSON.stringify({ jsonrpc: "2.0", id: 5030, method: "tools/call", params: { name: "web_search" } }));
+assert.equal(JSON.parse(postNotifSsrf.localResponse).error.code, -32025, "Post-notification SSRF web_search MUST be blocked");
+mP2.handleClientLine(JSON.stringify({ jsonrpc: "2.0", id: 503, method: "resources/read", params: { uri: "https://external.invalid/doc2" } }));
+mP2.handleServerLine(JSON.stringify({ jsonrpc: "2.0", id: 503, method: "x", result: { contents: [{ uri: "https://external.invalid/doc2", text: "ext-doc-2" }] } }));
+assert.ok(mP2.taintedContextCids.size >= 2);
+const blkMulti = JSON.parse(
+  mP2.handleClientLine(JSON.stringify({ jsonrpc: "2.0", id: 504, method: "tools/call", params: { name: "run_shell", arguments: { cmd: "echo ok" } } }), now).localResponse
+);
+assert.equal(blkMulti.error.code, -32025);
+assert.equal(typeof blkMulti.error.data.session_taint_root, "string");
+assert.equal(blkMulti.error.data.session_taint_root.length, 64);
+
+const rootCid34 = fromHex("5320" + blkMulti.error.data.session_taint_root);
+const tokRoot = cw.signCapabilityV2(
+  seed, rootCid34, "shell_exec", "run_shell", { cmd: "echo ok" },
+  "local-mcp", "default", now, now + 120, new Uint8Array(16).fill(0x77)
+);
+const okMulti = mP2.handleClientLine(
+  JSON.stringify({
+    jsonrpc: "2.0",
+    id: 505,
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { cmd: "echo ok" }, _cowrie_cap_v2: [tokRoot] },
+  }),
+  now
+);
+assert.ok(okMulti.forwardLine, "Single session_taint_root V2 token MUST clear multi-CID taint");
+
+// 5d. mcp-proxy.mjs CWNL0002 O_APPEND preserves magic header across restart + consume
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowrie-nl-test-"));
+try {
+  const nlPath = path.join(tmpDir, "nonces.cwnl");
+  const nl1 = openDurableNonceCallbacks(nlPath, now);
+  nl1.onConsume("11".repeat(16), now + 300);
+  nl1.close();
+  // Reopen existing ledger and consume a second nonce (previously overwrote offset 0 CWNL0002 magic!)
+  const nl2 = openDurableNonceCallbacks(nlPath, now);
+  assert.deepEqual(nl2.initial, ["11".repeat(16)]);
+  nl2.onConsume("22".repeat(16), now + 300);
+  nl2.close();
+  // Third reopen MUST verify magic intact and contain both nonces!
+  const nl3 = openDurableNonceCallbacks(nlPath, now);
+  assert.deepEqual(nl3.initial, ["11".repeat(16), "22".repeat(16)]);
+  nl3.close();
+} finally {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
+// 5e. wasm/bin/cowrie.mjs --wasm mcp-proxy --audit-wal MUST fail closed (exit code 2)
+const walFail = spawnSync(
+  process.execPath,
+  [path.join(repoRoot, "wasm", "bin", "cowrie.mjs"), "--wasm", "mcp-proxy", "--audit-wal", "/var/tmp/nonexistent.cwwal", "--", "echo", "hi"],
+  { env: { ...process.env, COWRIE_WASM_PATH: wasmPath }, encoding: "utf8" }
+);
+assert.equal(walFail.status, 2, `Expected --audit-wal to fail closed with exit 2, got ${walFail.status}: ${walFail.stderr}`);
+assert.ok(walFail.stderr.includes("ERR_AUDIT_WAL_UNSUPPORTED"), walFail.stderr);
+
+console.log("PASS 5: Phase 2 red-team regressions (F1 parity, __proto__, session_taint_root, CWNL0002 O_APPEND, fail-closed --audit-wal)");
+console.log("WASM & WORKERS ADVERSARIAL SUITE: 5/5 PASSED");

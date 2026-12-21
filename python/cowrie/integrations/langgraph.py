@@ -45,6 +45,10 @@ def make_langgraph_interrupt_approver(
                 "kind": "cowrie_taint_approval",
                 "tool": ctx.tool_name,
                 "action": ctx.action,
+                "args_hash": ctx.args_hash_hex,
+                "destination": ctx.destination,
+                "session_id": ctx.session_id,
+                "session_taint_root": ctx.session_taint_root_hex,
                 "tainted_cids": list(ctx.tainted_cids),
             }
         )
@@ -122,11 +126,15 @@ class CowrieLangGraphGuard(CowrieToolGuard):
 
         @functools.wraps(orig_run)
         def _guarded_run(*args: Any, **kwargs: Any) -> Any:
-            tokens = kwargs.pop("_cowrie_cap_v2", None) or kwargs.pop("_cowrie_declassify", None)
+            tokens = kwargs.pop("_cowrie_cap_v2", None)
+            if tokens is None:
+                tokens = kwargs.pop("_cowrie_declassify", None)
+            else:
+                kwargs.pop("_cowrie_declassify", None)
             call_args = {"args": list(args), **kwargs} if args else dict(kwargs)
-            kwargs.pop("_cowrie_parents", None)
+            clean_kwargs = {k: v for k, v in kwargs.items() if not str(k).startswith("_cowrie_")}
             self.check_before_call(tool_name, action=action, tool_args=call_args, declassify_tokens=tokens)
-            raw = orig_run(*args, **kwargs)
+            raw = orig_run(*args, **clean_kwargs)
             return self.seal_output(tool_name, raw, untrusted=untrusted).rendered_text
 
         object.__setattr__(tool, "_run", _guarded_run)
@@ -134,11 +142,15 @@ class CowrieLangGraphGuard(CowrieToolGuard):
         if orig_arun is not None and inspect.iscoroutinefunction(orig_arun):
             @functools.wraps(orig_arun)
             async def _guarded_arun(*args: Any, **kwargs: Any) -> Any:
-                tokens = kwargs.pop("_cowrie_cap_v2", None) or kwargs.pop("_cowrie_declassify", None)
+                tokens = kwargs.pop("_cowrie_cap_v2", None)
+                if tokens is None:
+                    tokens = kwargs.pop("_cowrie_declassify", None)
+                else:
+                    kwargs.pop("_cowrie_declassify", None)
                 call_args = {"args": list(args), **kwargs} if args else dict(kwargs)
-                kwargs.pop("_cowrie_parents", None)
+                clean_kwargs = {k: v for k, v in kwargs.items() if not str(k).startswith("_cowrie_")}
                 await self.acheck_before_call(tool_name, action=action, tool_args=call_args, declassify_tokens=tokens)
-                raw = await orig_arun(*args, **kwargs)
+                raw = await orig_arun(*args, **clean_kwargs)
                 return self.seal_output(tool_name, raw, untrusted=untrusted).rendered_text
 
             object.__setattr__(tool, "_arun", _guarded_arun)
@@ -154,13 +166,42 @@ class CowrieLangGraphGuard(CowrieToolGuard):
                 wrapped.append(self.make_cowrie_get_tool())
         return wrapped
 
+    @staticmethod
+    def _strip_tool_call_control_args(request: Any, tc: Any, args: Any) -> tuple[Any, Any, Any]:
+        if not isinstance(args, dict):
+            return request, args, None
+        tokens = args.get("_cowrie_cap_v2")
+        if tokens is None:
+            tokens = args.get("_cowrie_declassify")
+        check_args = {k: v for k, v in args.items() if k not in ("_cowrie_cap_v2", "_cowrie_declassify")}
+        clean_args = {k: v for k, v in args.items() if not str(k).startswith("_cowrie_")}
+        if len(clean_args) != len(args):
+            if isinstance(tc, dict):
+                tc_copy = dict(tc)
+                tc_copy["args"] = clean_args
+                if tc is request:
+                    request = tc_copy
+                elif hasattr(request, "model_copy"):
+                    request = request.model_copy(update={"tool_call": tc_copy})
+                else:
+                    try:
+                        request.tool_call = tc_copy
+                    except Exception:
+                        tc["args"] = clean_args
+            elif hasattr(tc, "args"):
+                try:
+                    tc.args = clean_args
+                except Exception:
+                    pass
+        return request, check_args, tokens
+
     def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         """Drop-in middleware for LangGraph `ToolNode(tools, wrap_tool_call=guard.wrap_tool_call)`."""
         tc = getattr(request, "tool_call", request)
         tool_name = tc.get("name", "") if isinstance(tc, dict) else getattr(tc, "name", "")
         args = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
-        tokens = (args.get("_cowrie_cap_v2") or args.get("_cowrie_declassify")) if isinstance(args, dict) else None
-        self.check_before_call(tool_name, tool_args=args, declassify_tokens=tokens)
+        request, check_args, tokens = self._strip_tool_call_control_args(request, tc, args)
+        self.check_before_call(tool_name, tool_args=check_args, declassify_tokens=tokens)
 
         result = handler(request)
         if hasattr(result, "content"):
@@ -178,8 +219,8 @@ class CowrieLangGraphGuard(CowrieToolGuard):
         tc = getattr(request, "tool_call", request)
         tool_name = tc.get("name", "") if isinstance(tc, dict) else getattr(tc, "name", "")
         args = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
-        tokens = (args.get("_cowrie_cap_v2") or args.get("_cowrie_declassify")) if isinstance(args, dict) else None
-        await self.acheck_before_call(tool_name, tool_args=args, declassify_tokens=tokens)
+        request, check_args, tokens = self._strip_tool_call_control_args(request, tc, args)
+        await self.acheck_before_call(tool_name, tool_args=check_args, declassify_tokens=tokens)
 
         result = handler(request)
         if inspect.isawaitable(result):

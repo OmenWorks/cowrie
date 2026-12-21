@@ -36,13 +36,40 @@ def _default_cache_dir() -> Path:
     return base / "cowrie" / "diffusers"
 
 
+_RESERVED_SENTINELS = frozenset({"$bytes", "$tensor", "$float", "$map"})
+
+
 def _normalize_for_cid(obj: Any) -> Any:
-    if obj is None or isinstance(obj, (bool, int, float, str)):
+    import math
+
+    if obj is None or isinstance(obj, (bool, int, str)):
         return obj
+    if isinstance(obj, float):
+        if math.isnan(obj):
+            return {"$float": "NaN"}
+        if math.isinf(obj):
+            return {"$float": "Infinity" if obj > 0 else "-Infinity"}
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return {"$bytes": bytes(obj).hex()}
+    if hasattr(obj, "detach") and hasattr(obj, "cpu") and hasattr(obj, "numpy"):
+        import torch
+        t = obj.detach().contiguous().cpu()
+        raw = t.view(torch.uint8).numpy().tobytes()
+        return {
+            "__torch_tensor__": {
+                "dtype": str(t.dtype).replace("torch.", ""),
+                "shape": list(t.shape),
+                "sha256": cowrie.sha256_hex(raw),
+            }
+        }
     if isinstance(obj, (list, tuple)):
         return [_normalize_for_cid(x) for x in obj]
     if isinstance(obj, dict):
-        return {str(k): _normalize_for_cid(v) for k, v in obj.items()}
+        out = {str(k): _normalize_for_cid(v) for k, v in obj.items()}
+        if any(k in _RESERVED_SENTINELS for k in out):
+            return {"$map": out}
+        return out
     return str(obj)
 
 
@@ -155,7 +182,9 @@ class CowrieDiffusersCache:
             self.model_sha = cowrie.fingerprint_model(str(model_weights_path))
         else:
             self.model_sha = cowrie.sha256_hex(f"diffusers:{model_id}".encode("utf-8"))
-        self.verify_hash = bool(verify_hash)
+        if not verify_hash:
+            raise ValueError("verify_hash must remain True (Cowrie CWSP verification is fail-closed)")
+        self.verify_hash = True
         self.hits = 0
         self.misses = 0
 

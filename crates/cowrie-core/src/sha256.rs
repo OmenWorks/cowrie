@@ -384,6 +384,8 @@ impl Sha256 {
         for (i, w) in self.h.iter().enumerate() {
             out[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
         }
+        zeroize_bytes(&mut self.buf);
+        zeroize_u32s(&mut self.h);
         out
     }
 }
@@ -402,6 +404,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
 fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_u32s(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
     }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
@@ -832,6 +842,24 @@ where
     }
 }
 
+/// Strict-provenance-preserving mutable pointer wrapper for disjoint-index writes inside `parallel_for`.
+pub(crate) struct SendMutPtr<T>(*mut T);
+
+unsafe impl<T> Send for SendMutPtr<T> {}
+unsafe impl<T> Sync for SendMutPtr<T> {}
+
+impl<T> SendMutPtr<T> {
+    #[inline]
+    pub(crate) fn new(ptr: *mut T) -> Self {
+        Self(ptr)
+    }
+
+    #[inline]
+    pub(crate) unsafe fn add(&self, count: usize) -> *mut T {
+        self.0.add(count)
+    }
+}
+
 /// Parallel 4 MiB chunked RFC 6962 Merkle SHA-256 digest for large `StatePage` & tensor payloads.
 /// 100% deterministic regardless of core count; uses bounded reusable `WorkerPool`.
 pub fn sha256_parallel_merkle(data: &[u8]) -> [u8; 32] {
@@ -844,14 +872,13 @@ pub fn sha256_parallel_merkle(data: &[u8]) -> [u8; 32] {
     }
 
     let mut leaves = vec![[0u8; 32]; n];
-    let leaves_ptr = leaves.as_mut_ptr() as usize;
+    let leaves_ptr = SendMutPtr::new(leaves.as_mut_ptr());
     parallel_for(n, |idx| {
         let start = idx * STATEPAGE_CHUNK_BYTES;
         let end = (start + STATEPAGE_CHUNK_BYTES).min(data.len());
         let digest = merkle_leaf(&data[start..end]);
         unsafe {
-            let dst = (leaves_ptr as *mut [u8; 32]).add(idx);
-            *dst = digest;
+            *leaves_ptr.add(idx) = digest;
         }
     });
     reduce_merkle_leaves(leaves)

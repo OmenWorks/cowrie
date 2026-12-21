@@ -20,21 +20,25 @@ jobs:
             target: x86_64-unknown-linux-gnu
             plat_tag: manylinux_2_28_x86_64
             lib_name: libcowrie_core.so
+            lease_lib_name: libcowrie_lease.so
             bin_name: cowrie
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             plat_tag: manylinux_2_28_aarch64
             lib_name: libcowrie_core.so
+            lease_lib_name: libcowrie_lease.so
             bin_name: cowrie
           - os: macos-14
             target: aarch64-apple-darwin
             plat_tag: macosx_11_0_arm64
             lib_name: libcowrie_core.dylib
+            lease_lib_name: libcowrie_lease.dylib
             bin_name: cowrie
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             plat_tag: win_amd64
             lib_name: cowrie_core.dll
+            lease_lib_name: cowrie_lease.dll
             bin_name: cowrie.exe
     runs-on: ${{ matrix.os }}
     steps:
@@ -45,12 +49,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build native Rust core & CLI
+      - name: Build native Rust workspace (cowrie-core + cowrie-lease + cowrie-cli)
         shell: bash
         run: |
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --workspace --release --target ${{ matrix.target }}
           mkdir -p /tmp/cowrie-stage
           cp target/${{ matrix.target }}/release/${{ matrix.lib_name }} /tmp/cowrie-stage/
+          cp target/${{ matrix.target }}/release/${{ matrix.lease_lib_name }} /tmp/cowrie-stage/
           cp target/${{ matrix.target }}/release/${{ matrix.bin_name }} /tmp/cowrie-stage/
       - name: Build self-contained py3-none wheel
         shell: bash
@@ -61,7 +66,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist-bins
-          tar -czf dist-bins/cowrie-${{ matrix.target }}.tar.gz -C /tmp/cowrie-stage ${{ matrix.bin_name }} ${{ matrix.lib_name }}
+          tar -czf dist-bins/cowrie-${{ matrix.target }}.tar.gz -C /tmp/cowrie-stage ${{ matrix.bin_name }} ${{ matrix.lib_name }} ${{ matrix.lease_lib_name }}
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}

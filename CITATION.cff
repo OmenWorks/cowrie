@@ -10,8 +10,8 @@ authors:
 repository-code: "https://github.com/OmenWorks/cowrie"
 url: "https://omenworks.dev"
 license: Apache-2.0
-version: "1.3.1"
-date-released: "2026-12-01"
+version: "2.0.0"
+date-released: "2026-12-20"
 keywords:
   - canonical-serialization
   - ai-infrastructure
@@ -27,8 +27,10 @@ keywords:
   - merkle-tree
 abstract: >-
   Cowrie is a zero-dependency Rust/C-ABI/WebAssembly canonical binary container (COWR/CWRF),
-  verified 16 KB-aligned inference state checkpoint format (CWSP StatePages split into Profile E
-  Edge and Profile C Cloud), S3 semantic handoff capsule format, Capability V2 (COWRIE_CAP_V2) and
-  tiered Autonomy Lease (COWRIE_LEASE_V1) provenance runtime, and offline audit verifier
-  (cowrie verify-bundle), verified by 40 Lean 4 theorems (26 Lean kernel mutants + 16 constructive
-  refutations) and a 753-case differential harness.
+  verified 16 KB-aligned inference state checkpoint format (CWSP v1/v2 StatePages split into
+  Profile E Edge, Profile C Cloud, and Omen-Minsky Tier-2 hibernation), Two-Level Physical
+  Quarantine (FrameTaintScope), Capability V2 (COWRIE_CAP_V2) and split zero-dependency Autonomy
+  Lease (cowrie-lease / COWRIE_LEASE_V1) provenance runtime, Lifetime III CWRF NVMe adapter pack
+  verifier, and offline audit verifier (cowrie verify-bundle), verified by 40 Lean 4 theorems
+  (26 Lean kernel mutants + 16 constructive refutations + 1,664-vector Lean 4 <-> WASM lockstep)
+  and a 722-case Rust/WASM/Python differential harness.

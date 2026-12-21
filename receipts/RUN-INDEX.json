@@ -261,7 +261,7 @@
     {
       "part": "Part 2",
       "exp_id": "REFRAME-PART2-COLAB-H100-PROBE",
-      "receipt": "reports/RUN-PART-2.md",
+      "receipt": "receipts/receipt_reframe_cloud_32k_250k_blackwell.json",
       "model": "N/A (GPU allocation probe)",
       "params_total": "N/A",
       "params_active": "N/A",

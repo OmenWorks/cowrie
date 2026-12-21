@@ -9,5 +9,5 @@ description = "Adversarial differential harness for Cowrie (standalone, outside 
 cowrie-core = { path = "../../crates/cowrie-core" }
 
 # Deliberately standalone workspace so Cargo NEVER mutates the root Cargo.lock
-# (tests/test_adversarial_and_legacy.py asserts root Cargo.lock == {cowrie-core, cowrie-cli}).
+# (tests/test_invariants_lint.py asserts root Cargo.lock == {cowrie-core, cowrie-lease, cowrie-cli}).
 [workspace]

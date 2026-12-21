@@ -2,6 +2,24 @@
 
 All notable changes to Cowrie (`cowrie-ai`) are documented in this file.
 
+## [2.0.0] — 2026-12-20
+
+### Via Negativa Architecture Cut, `cowrie-lease` Split & Omen–Minsky v2 Seam
+- **Zero-Dependency Workspace Split (`Cargo.lock == {cowrie-core, cowrie-lease, cowrie-cli}`):** Extracted `lease.rs` (`4,918` LOC) and all `cowrie_lease_*` C-ABI symbols into standalone workspace crate `crates/cowrie-lease` (`libcowrie_lease.{so,dylib,dll}` + `crates/cowrie-lease/include/cowrie_lease.h`) while keeping `0` third-party Rust crates. Reduced zero-import `wasm/cowrie_core.wasm` by `-8.3%` (`382,255 B` / `137.9 KiB` gz → **`350,929 B` / `126.4 KiB` gz**, `0` host imports).
+- **Via Negativa Repo Bloat Cut (`-69.5%` repo size, `-20.4K` LOC, `-59` tracked files):**
+  - Removed `8.1 MiB` (`36` files) of orphaned HTML doc assets (`docs/ai-data-format-assets/`, `docs/making-cowrie-assets/`, `docs/making-manual.css`).
+  - Retired legacy Bend stack (`formal/*.bend`, Bend harness/oracle, 90-min `.github/workflows/nightly-kernel.yml`); Lean 4 (`40` theorems, `1,664`-vector Lean 4 ↔ WASM lockstep) and `722`-case Rust/WASM/Python differential harness remain active.
+  - Pruned frozen `ivf.rs` (`CWIV`), `zonemap.rs` (`CWZM`), `LiveIvfStore`, `fuzz/fuzz_targets/ivf.rs`, `bench-live-ivf`, `StatelessChallengeVerifier` (`COWRIE_CHAL_V2`), dead V1 `cowrie_declassify_{sign,verify}` and always-fail `cowrie_statepage_open*`/`save` C-ABI stubs, mock-only `adapters/{comfyui,lancedb}`, `adapters/eureka/` (maintained in `eureka-engine`), V1 `LlamaCowrieMemory`, stale personal-path demo scripts, and Cloudflare Worker `/v1/declassify/*` + non-DO fallback (HTTP `503` fail-closed when DO binding is absent).
+  - Re-gated ablation-failed `B2-b` virtualization **OFF (`0`) by default** across Python `CowrieToolGuard`, WASM `CowrieMcpMediator`, and `wrangler.toml` (opt-in `>= 64 KB` for large logs and Minsky Spill Arena retrieval).
+- **Omen–Minsky v2 Three-Lifetime Seam (`libcowrie_core`, `cowrie.h`, Python SDK):**
+  - **Lifetime I Tier-2 Hibernation (`CWSP v2`, `layout_ver = 2`, `plane_a_len = 308`):** 100% backward-compatible with v1 (`plane_a_len = 276`); adds `COWRIE_SSM_{NONE_PURE_ATTN=3, Q8_0_SPLIT=4, HYBRID_Q8=5}`, `COWRIE_CWSP_GEOM_{FOLD_GLOBAL_KV, SWA_RING, HAS_TAINT_ROOT}`, `kv_shared_layers`, `swa_kv_cap_tokens` (64-token units), and an HMAC-authenticated `taint_root_32` (`cowrie_statepage_save_v2` / `cowrie_statepage_meta_v2`).
+  - **Lifetime II Physical Quarantine (`FrameTaintScope`):** LIFO frame taint stack (`cowrie_frame_taint_*`) enforcing Level 1 Attention Quarantine (`cap_empty && regs_clean && world_clean`) and Level 2 1-Bit-Bounded Non-Interference (`+ budget_isolated && handle_opaque`) while retaining monotonic `history_cids` and `COWRIE_TAINT_SET_V1` live roots.
+  - **Lifetime III Verified NVMe Adapter Packs (`CWRF`, `flags = 0`):** Added `verify_adapter_pack_cwrf` / `cowrie_adapter_pack_verify_file` verifying SHA-NI 4 MiB Merkle proofs, Frame 0 `cowrie.adapter_pack.v1` manifest, `TAG_TENSOR_REF` bounds, and `base_model_sha` pins with `0 B` SSD writes.
+  - **Single Audited Rust `CWNL0002` NonceLedger C-ABI & Full-File Model SHA-256:** Exported `cowrie_nonce_ledger_{open,consume,close}` (wired directly into Python `DurableNonceLedger(path)`) and `cowrie_model_fingerprint_full` (`(dev, ino, size, mtime_ns)` cached 100% SHA-256).
+- **Three-Pass Adversarial Red-Team Security Hardening (`213/213` attacks refused, `35/35` Rust workspace tests):**
+  - Core/Storage/Crypto/FFI: enforced minimal `CWRF` `plane_c_off == align_16kb(pa_end)`, validated `CWSP` Page-0 + `state_sha` for both `hash_mode=0` and `1`, fixed `WalStore` `flock`+`(dev, ino)` split-brain & `sync_all` rollback, added per-op `flock` + sibling tail sync to `NonceLedger`, zeroized `Sha256`/`Sha512`/`GeP3::scalarmult`, fixed `cowrie_frame_verify` overlap UB & `from_raw_parts` bounds, fixed `$map` $O(1)$ move & `checked_tensor_min_bytes` symmetry, and fixed `cowrie_lease_check_path` `(NULL, >0)` fail-closed guard.
+  - Security/Leases/Evidence/MCP/Adapters: closed `is_secret_path` backslash-overwrite allowlist bypass, nested `_cowrie_*` smuggling across Rust/WASM/Python, Node `CWNL0002` offset-0 magic clobber & 16 MiB line cap, `wasm/bin/cowrie.mjs` `/tmp` hijack, `rollback_lease_to_seq` intra-workspace symlink overwrite/delete & `umask` strip, `fresh_v2_ok` policy/budget/dual-key escape hatch, Rust/WASM batch-response rug-pull drop & hybrid `method`+`result` bypass, `EvidenceBundle` revoked-key `EvidenceSeal` backdating & multi-segment 0-record `CWAL v2` anchor spoofing, Cloudflare DO `pendingCalls` FIFO taint bypass & pre-upstream `spentNonces` eviction replay, vLLM V4 `512 MiB`/`8 GiB` caps & `MambaSpec`/`orig_dtype` bugs, and `canonicalize_a2_split` real `volatile_keys` splitting.
+
 ## [1.3.1] — 2026-12-01
 
 ### Release, CLI & Packaging Fixes (Supersedes `v1.3.0`)

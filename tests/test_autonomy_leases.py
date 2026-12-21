@@ -980,6 +980,298 @@ def test_cli_help_flags_and_unpublished_npx_refusal() -> None:
     assert "unpublished" in npx_res.stderr.lower() and "--bin cowrie" in npx_res.stderr, npx_res.stderr
 
 
+def test_phase2_redteam_lease_security_regressions() -> None:
+    """Phase 2 red-team regressions: fresh_v2_ok policy/revocation/separate-key enforcement (G3),
+    T2 wildcard glob hardening, rollback symlink refusal + fchmod preservation, revocation sig
+    preservation, and Python guard cowrie_get taint + privileged_overrides fix."""
+    import hashlib
+
+    seed = bytes([0x81]) * 32
+    pk_hex = cowrie.ed25519_pubkey(seed).hex()
+    hr_seed = bytes([0x82]) * 32
+    hr_pk_hex = cowrie.ed25519_pubkey(hr_seed).hex()
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td).resolve()
+        ws = base / "ws"
+        ws.mkdir()
+        (ws / "victim.txt").write_text("UNTOUCHED_VICTIM\n", encoding="utf-8")
+        (ws / "target.txt").write_text("ORIG_TARGET\n", encoding="utf-8")
+        os.chmod(ws / "target.txt", 0o775)
+        sd = base / "state"
+
+        # 1. Policy with allow_high_risk=false MUST block fresh_v2_ok escape hatch!
+        pol_no_hr = base / "pol_no_hr.json"
+        pol_no_hr.write_text(json.dumps({
+            "leases": {"require_lease": True, "allow_high_risk": False, "max_tier": "T1"},
+        }), encoding="utf-8")
+        l_t1 = _make_lease_json(
+            seed, lease_id="l-no-hr", subject="sess-lease", workspace_root=str(ws),
+            max_actions=5, max_bytes_written=4096,
+        )
+        l_t1_path = base / "l_t1.json"
+        l_t1_path.write_text(json.dumps(l_t1), encoding="utf-8")
+        p1 = _spawn_proxy(
+            lease_path=str(l_t1_path), lease_pubkey=pk_hex, owner_pubkey=pk_hex,
+            state_dir=str(sd), policy_path=str(pol_no_hr), mock_ws_root=str(ws),
+        )
+        try:
+            sh_args = {"cmd": "echo bypass"}
+            now = int(time.time())
+            clean_root = b"\x53\x20" + hashlib.sha256(b"COWRIE_TAINT_SET_V1\x00").digest()
+            tok = cowrie.sign_capability_v2(
+                seed, clean_root, "shell_exec", "run_shell", sh_args,
+                "local-mcp", "sess-lease", now, now + 120,
+            )
+            r_blk = _rpc(p1, {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "run_shell", "arguments": sh_args, "_cowrie_cap_v2": [tok]},
+            })
+            assert r_blk["error"]["code"] == -32025 and r_blk["error"]["message"] == "ERR_LEASE_TIER_DENIED", r_blk
+        finally:
+            _close(p1)
+
+        # 2. Policy with require_separate_high_risk_key=true MUST reject fresh V2 signed by lease_pubkey!
+        pol_sep = base / "pol_sep.json"
+        pol_sep.write_text(json.dumps({
+            "leases": {
+                "require_lease": True, "allow_high_risk": True, "max_tier": "T2",
+                "issue_rules": {"require_separate_high_risk_key": True},
+            },
+        }), encoding="utf-8")
+        l_t1_sep = _make_lease_json(
+            seed, lease_id="l-sep-1", subject="sess-lease", workspace_root=str(ws),
+            max_actions=5, max_bytes_written=4096,
+        )
+        l_sep_path = base / "l_sep.json"
+        l_sep_path.write_text(json.dumps(l_t1_sep), encoding="utf-8")
+        p2 = _spawn_proxy(
+            lease_path=str(l_sep_path), lease_pubkey=pk_hex, high_risk_pubkey=hr_pk_hex,
+            owner_pubkey=pk_hex, state_dir=str(sd), policy_path=str(pol_sep), mock_ws_root=str(ws),
+        )
+        try:
+            sh_args = {"cmd": "echo sep"}
+            now = int(time.time())
+            clean_root = b"\x53\x20" + hashlib.sha256(b"COWRIE_TAINT_SET_V1\x00").digest()
+            tok_same_key = cowrie.sign_capability_v2(
+                seed, clean_root, "shell_exec", "run_shell", sh_args,
+                "local-mcp", "sess-lease", now, now + 120,
+            )
+            r_same_blk = _rpc(p2, {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "run_shell", "arguments": sh_args, "_cowrie_cap_v2": [tok_same_key]},
+            })
+            assert r_same_blk["error"]["code"] == -32025, r_same_blk
+
+            tok_hr_key = cowrie.sign_capability_v2(
+                hr_seed, clean_root, "shell_exec", "run_shell", sh_args,
+                "local-mcp", "sess-lease", now, now + 120,
+            )
+            r_hr_ok = _rpc(p2, {
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "run_shell", "arguments": sh_args, "_cowrie_cap_v2": [tok_hr_key]},
+            })
+            assert "result" in r_hr_ok, r_hr_ok
+        finally:
+            _close(p2)
+
+        # 3. Revoked T2 lease MUST NOT be bypassed via fresh_v2_ok!
+        l_t2_rev = _make_lease_json(
+            seed, lease_id="l-t2-rev", subject="sess-lease", workspace_root=str(ws),
+            tier="T2", allowed_actions=["shell_exec"], allowed_tool_globs=["run_shell"],
+            max_actions=5, max_bytes_written=0, ttl=120,
+            flags=["long_lease", "high_risk"], high_risk_seed=hr_seed,
+        )
+        l_rev_path = base / "l_t2_rev.json"
+        l_rev_path.write_text(json.dumps(l_t2_rev), encoding="utf-8")
+        p3 = _spawn_proxy(
+            lease_path=str(l_rev_path), lease_pubkey=pk_hex, high_risk_pubkey=hr_pk_hex,
+            owner_pubkey=hr_pk_hex, state_dir=str(sd), mock_ws_root=str(ws),
+        )
+        try:
+            _run_cli("lease", "revoke", "--lease-id", "l-t2-rev", "--state-dir", str(sd), "--reason", "compromised")
+            sh_args = {"cmd": "echo after-revoke"}
+            now = int(time.time())
+            clean_root = b"\x53\x20" + hashlib.sha256(b"COWRIE_TAINT_SET_V1\x00").digest()
+            tok_rev = cowrie.sign_capability_v2(
+                hr_seed, clean_root, "shell_exec", "run_shell", sh_args,
+                "local-mcp", "sess-lease", now, now + 120,
+            )
+            r_rev_blk = _rpc(p3, {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "run_shell", "arguments": sh_args, "_cowrie_cap_v2": [tok_rev]},
+            })
+            assert r_rev_blk["error"]["code"] == -32025 and r_rev_blk["error"]["message"] == "ERR_LEASE_REVOKED", r_rev_blk
+        finally:
+            _close(p3)
+
+        # 3b. Exhausted T1 lease (actions_used == max_actions) AND tainted exhausted T2 external_calls lease
+        #     MUST NOT be bypassed via fresh_v2_ok!
+        l_t1_exh = _make_lease_json(
+            seed, lease_id="l-t1-exh", subject="sess-lease", workspace_root=str(ws),
+            max_actions=1, max_bytes_written=4096, flags=["long_lease"],
+        )
+        l_t1_exh_path = base / "l_t1_exh.json"
+        l_t1_exh_path.write_text(json.dumps(l_t1_exh), encoding="utf-8")
+        p3b = _spawn_proxy(
+            lease_path=str(l_t1_exh_path), lease_pubkey=pk_hex, owner_pubkey=pk_hex,
+            state_dir=str(sd), mock_ws_root=str(ws),
+        )
+        try:
+            r_w1 = _rpc(p3b, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write_file", "arguments": {"path": "target.txt", "content": "A\n"}}})
+            assert "result" in r_w1, r_w1
+            sh_args = {"cmd": "echo exhausted-bypass"}
+            now = int(time.time())
+            clean_root = b"\x53\x20" + hashlib.sha256(b"COWRIE_TAINT_SET_V1\x00").digest()
+            tok_exh = cowrie.sign_capability_v2(
+                seed, clean_root, "shell_exec", "run_shell", sh_args,
+                "local-mcp", "sess-lease", now, now + 120,
+            )
+            r_exh_blk = _rpc(p3b, {
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "run_shell", "arguments": sh_args, "_cowrie_cap_v2": [tok_exh]},
+            })
+            assert r_exh_blk["error"]["code"] == -32025, r_exh_blk
+        finally:
+            _close(p3b)
+        # Restore target.txt original content and mode for rollback test below
+        (ws / "target.txt").write_text("ORIG_TARGET\n", encoding="utf-8")
+        os.chmod(ws / "target.txt", 0o775)
+
+        l_t2_exh = _make_lease_json(
+            seed, lease_id="l-t2-exh", subject="sess-lease", workspace_root=str(ws),
+            tier="T2", allowed_actions=["publish"], allowed_tool_globs=["deploy_release"],
+            max_actions=5, max_bytes_written=0, max_external_calls=1, ttl=120,
+            flags=["long_lease", "high_risk"], high_risk_seed=hr_seed,
+        )
+        l_t2_exh_path = base / "l_t2_exh.json"
+        l_t2_exh_path.write_text(json.dumps(l_t2_exh), encoding="utf-8")
+        p3c = _spawn_proxy(
+            lease_path=str(l_t2_exh_path), lease_pubkey=pk_hex, high_risk_pubkey=hr_pk_hex,
+            owner_pubkey=hr_pk_hex, state_dir=str(sd), mock_ws_root=str(ws),
+        )
+        try:
+            r_d1 = _rpc(p3c, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "deploy_release", "arguments": {"tag": "v1"}}})
+            assert "result" in r_d1, r_d1
+            # Taint session, then attempt 2nd deploy_release with valid fresh V2 token -> MUST hit ERR_LEASE_BUDGET_EXHAUSTED, NOT bypass!
+            r_tr = _rpc(p3c, {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "https://ext.test/t2"}})
+            t_cid = bytes.fromhex(r_tr["result"]["_meta"]["cowrie"]["cid"])
+            root_cid = cowrie.session_taint_root_cid([t_cid])
+            now = int(time.time())
+            tok_pub = cowrie.sign_capability_v2(
+                hr_seed, root_cid, "net_exfil", "deploy_release", {"tag": "v2"},
+                "local-mcp", "sess-lease", now, now + 120,
+            )
+            r_d2 = _rpc(p3c, {
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "deploy_release", "arguments": {"tag": "v2"}, "_cowrie_cap_v2": [tok_pub]},
+            })
+            assert r_d2["error"]["code"] == -32025 and r_d2["error"]["message"] == "ERR_LEASE_BUDGET_EXHAUSTED", r_d2
+        finally:
+            _close(p3c)
+
+        # 4. T2 all-wildcard tool globs ("***", "?*") refused
+        seed_f = base / "seed.hex"
+        seed_f.write_text(seed.hex() + "\n", encoding="utf-8")
+        os.chmod(seed_f, 0o600)
+        hr_f = base / "hr.hex"
+        hr_f.write_text(hr_seed.hex() + "\n", encoding="utf-8")
+        os.chmod(hr_f, 0o600)
+        for bad_glob in ("***", "?*"):
+            res_w = _run_cli(
+                "lease", "issue", "--seed-file", str(seed_f), "--high-risk-seed-file", str(hr_f),
+                "--lease-id", "l-bad-wild", "--subject", "sess-w", "--workspace-root", str(ws),
+                "--tier", "T2", "--actions", "shell_exec", "--tools", bad_glob,
+                "--high-risk", "--single-use", "--ttl", "60",
+                check=False,
+            )
+            assert res_w.returncode != 0 and "t2_wildcard_tool_forbidden" in res_w.stderr, res_w.stderr
+
+        # Also verify `cowrie lease issue --out` writes atomically with 0600 permissions
+        out_lease_p = base / "issued_0600.lease.json"
+        _run_cli(
+            "lease", "issue", "--seed-file", str(seed_f),
+            "--lease-id", "l-out-0600", "--subject", "sess-w", "--workspace-root", str(ws),
+            "--tier", "T1", "--actions", "fs_write", "--tools", "write_file",
+            "--single-use", "--ttl", "60", "--out", str(out_lease_p),
+        )
+        assert (os.stat(out_lease_p).st_mode & 0o777) == 0o600
+
+        # 5. RevocationList preserves signatures across subsequent revocations
+        rev_file = sd / "rev_sig_test.json"
+        _run_cli("lease", "revoke", "--lease-id", "l-sig-1", "--revocations", str(rev_file), "--seed-file", str(seed_f))
+        _run_cli("lease", "revoke", "--lease-id", "l-sig-2", "--revocations", str(rev_file))
+        rev_doc = json.loads(rev_file.read_text(encoding="utf-8"))
+        e1 = next(x for x in rev_doc["revoked"] if x["lease_id"] == "l-sig-1")
+        assert isinstance(e1.get("signature"), str) and len(e1["signature"]) == 128, e1
+
+        # 6. CLI rollback refuses intra-workspace symlink & preserves 0o775 mode
+        l_rb = _make_lease_json(
+            seed, lease_id="l-rb-cli", subject="sess-lease", workspace_root=str(ws),
+            max_actions=5, max_bytes_written=4096,
+        )
+        l_rb_path = base / "l_rb.json"
+        l_rb_path.write_text(json.dumps(l_rb), encoding="utf-8")
+        p4 = _spawn_proxy(
+            lease_path=str(l_rb_path), lease_pubkey=pk_hex, state_dir=str(sd), mock_ws_root=str(ws),
+        )
+        try:
+            r_wr = _rpc(p4, {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "write_file", "arguments": {"path": "target.txt", "content": "CHANGED\n"}},
+            })
+            assert "result" in r_wr, r_wr
+        finally:
+            _close(p4)
+        (ws / "target.txt").unlink()
+        (ws / "target.txt").symlink_to(ws / "victim.txt")
+        rb_sym = _run_cli("lease", "rollback", "--lease", "l-rb-cli", "--to", "0", "--state-dir", str(sd), check=False)
+        assert rb_sym.returncode != 0 and "ERR_LEASE_PATH_ESCAPE" in rb_sym.stderr, rb_sym.stderr
+        assert (ws / "victim.txt").read_text(encoding="utf-8") == "UNTOUCHED_VICTIM\n"
+        (ws / "target.txt").unlink()
+        (ws / "target.txt").write_text("CHANGED\n", encoding="utf-8")
+        os.chmod(ws / "target.txt", 0o600)
+        rb_ok = json.loads(_run_cli("lease", "rollback", "--lease", "l-rb-cli", "--to", "0", "--state-dir", str(sd)).stdout)
+        assert rb_ok["actions_reverted"] == 1
+        assert (ws / "target.txt").read_text(encoding="utf-8") == "ORIG_TARGET\n"
+        assert (os.stat(ws / "target.txt").st_mode & 0o777) == 0o775
+
+        # 7. Python guard: cowrie_get on tainted virtual handle invalidates T2 lease & privileged_overrides check
+        t2_py = _make_lease_json(
+            seed, lease_id="l-py-t2", subject="sess-py", workspace_root=str(ws),
+            tier="T2", allowed_actions=["shell_exec"], allowed_tool_globs=["run_shell", "deploy_release"],
+            max_actions=5, max_bytes_written=0, max_external_calls=0, ttl=120,
+            flags=["long_lease", "high_risk"], high_risk_seed=hr_seed,
+        )
+        g = CowrieToolGuard(
+            virtualize_bytes=128,
+            lease=t2_py,
+            lease_pubkey_hex=pk_hex,
+            high_risk_pubkey_hex=hr_pk_hex,
+            session_id="sess-py",
+            privileged_overrides={"deploy_release": "shell_exec"},
+        )
+        # privileged_overrides maps deploy_release -> shell_exec (not publish), so max_external_calls=0 still allows it!
+        g.check_before_call("deploy_release", tool_args={"tag": "v1"})
+        # Store a large tainted handle, then reset_taint + renew fresh T2 lease, then call cowrie_get -> MUST invalidate T2!
+        sealed = g.seal_output("web_search", {"rows": [{"k": "v" * 200}]})
+        assert sealed.virtualized and sealed.tainted
+        g.reset_taint()
+        t2_py2 = _make_lease_json(
+            seed, lease_id="l-py-t2-2", subject="sess-py", workspace_root=str(ws),
+            tier="T2", allowed_actions=["shell_exec"], allowed_tool_globs=["run_shell"],
+            max_actions=5, max_bytes_written=0, ttl=120,
+            flags=["long_lease", "high_risk"], high_risk_seed=hr_seed,
+        )
+        g.renew_lease(t2_py2)
+        _ = g.cowrie_get(sealed.handle, pointer="/rows/0")
+        try:
+            g.check_before_call("run_shell", tool_args={"cmd": "echo hi"})
+            raise AssertionError("cowrie_get on tainted handle must invalidate T2 lease!")
+        except CowrieTaintBlockedError as exc:
+            assert exc.reason == "ERR_LEASE_TAINT_MISMATCH", exc
+
+
 def main() -> int:
     tests = [
         test_expired_replayed_revoked_wrong_subject_and_absent_lease_refused,
@@ -990,6 +1282,7 @@ def main() -> int:
         test_renewal_policy_and_python_guard_parity,
         test_file_hot_reload_fresh_v2_t2_spend_budget_and_tampered_rollback_cli,
         test_cli_help_flags_and_unpublished_npx_refusal,
+        test_phase2_redteam_lease_security_regressions,
     ]
     for fn in tests:
         t0 = time.monotonic()

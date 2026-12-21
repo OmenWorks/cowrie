@@ -1,18 +1,17 @@
-"""Python ctypes binding over the single audited Rust `libcowrie_core` shared library (v1.3)."""
+"""Python ctypes binding over the audited Rust `libcowrie_core` and `libcowrie_lease` shared libraries (v2)."""
 
 import ctypes
-import hashlib
+from dataclasses import dataclass
 import hmac as _hmac
 import json
 import os
 import stat
-import struct
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-__version__ = "1.3.1"
+__version__ = "2.0.0"
 
 AUTH_SYS_POLICY    = 0x01
 AUTH_VERIFIED_TOOL = 0x02
@@ -24,11 +23,36 @@ EPI_OBSERVED  = 0x01
 EPI_DERIVED   = 0x02
 EPI_ESTIMATED = 0x03
 
+# StatePage KV quantization & SSM dtype tags (matches cowrie.h / SPEC.md)
+KV_FP16     = 0
+KV_Q4_0     = 1
+KV_Q8_0     = 2
+KV_F32      = 3
+KV_BF16     = 10
+KV_U8       = 11
+KV_FP8_E4M3 = 12
+KV_FP8_E5M2 = 13
+KV_OTHER    = 14
+
+SSM_FP16           = 0
+SSM_BF16           = 1
+SSM_FP32           = 2
+SSM_NONE_PURE_ATTN = 3
+SSM_Q8_0_SPLIT     = 4
+SSM_HYBRID_Q8      = 5
+
+# CWSP v2 geometry flags (Lifetime I Tier-2 Minsky Hibernation)
+CWSP_GEOM_FOLD_GLOBAL_KV = 1
+CWSP_GEOM_SWA_RING       = 2
+CWSP_GEOM_HAS_TAINT_ROOT = 4
+
+# FrameTaintScope Two-Level Physical Quarantine verdicts
+QUARANTINE_PROPAGATED             = 0
+QUARANTINE_LEVEL1_ATTENTION       = 1
+QUARANTINE_LEVEL2_NON_INTERFERENCE = 2
+
 DEFAULT_MAX_CAP_TTL_SECS = 300
 MAX_CLOCK_SKEW_SECS = 30
-_NONCE_LEDGER_MAGIC = b"CWNL0002"
-_NONCE_RECORD_BYTES = 24
-_CHALLENGE_V2_DOMAIN = b"COWRIE_CHAL_V2\x00"
 
 ACTION_CODES = {
     "read_only": 0,
@@ -49,11 +73,31 @@ def _lib_filename() -> str:
     return "libcowrie_core.so"
 
 
+def _lease_lib_filename() -> str:
+    if sys.platform == "darwin":
+        return "libcowrie_lease.dylib"
+    if sys.platform == "win32":
+        return "cowrie_lease.dll"
+    return "libcowrie_lease.so"
+
+
 _REQUIRED_ABI_SYMBOLS = (
     "cowrie_cap_v2_verify",
     "cowrie_evidence_verify_bundle",
     "cowrie_session_taint_root",
     "cowrie_statepage_probe_header",
+    "cowrie_nonce_ledger_open",
+    "cowrie_model_fingerprint_full",
+    "cowrie_statepage_save_v2",
+    "cowrie_statepage_meta_v2",
+    "cowrie_frame_taint_new",
+    "cowrie_adapter_pack_verify_file",
+)
+
+_LEASE_REQUIRED_ABI_SYMBOLS = (
+    "cowrie_lease_v1_sign_json",
+    "cowrie_lease_v1_verify_json",
+    "cowrie_lease_check_path",
 )
 
 
@@ -83,15 +127,6 @@ class CowrieBuf(ctypes.Structure):
         ("data", ctypes.POINTER(ctypes.c_uint8)),
         ("len", ctypes.c_size_t),
         ("cap", ctypes.c_size_t),
-    ]
-
-
-class CowrieIvfHit(ctypes.Structure):
-    _fields_ = [
-        ("orig_id", ctypes.c_uint32),
-        ("score", ctypes.c_float),
-        ("conf", ctypes.c_float),
-        ("auth", ctypes.c_uint8),
     ]
 
 
@@ -176,7 +211,81 @@ def _find_lib() -> str:
     return path
 
 
+def _configure_lease_lib(lib: Any) -> Any:
+    lib.cowrie_lease_v1_sign_json.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(CowrieBuf)
+    ]
+    lib.cowrie_lease_v1_sign_json.restype = ctypes.c_int
+    lib.cowrie_lease_v1_verify_json.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64,
+    ]
+    lib.cowrie_lease_v1_verify_json.restype = ctypes.c_int
+    lib.cowrie_lease_check_path.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.POINTER(CowrieBuf),
+    ]
+    lib.cowrie_lease_check_path.restype = ctypes.c_int
+    if hasattr(lib, "cowrie_lease_buf_free"):
+        lib.cowrie_lease_buf_free.argtypes = [CowrieBuf]
+    return lib
+
+
+def _load_lease_lib() -> tuple[Optional[str], Optional[Any]]:
+    lease_name = _lease_lib_filename()
+    env = os.environ.get("COWRIE_LEASE_LIB")
+    if env:
+        p = Path(env)
+        if not p.exists() and not p.is_symlink():
+            raise FileNotFoundError(
+                f"COWRIE_LEASE_LIB={env!r} does not exist; unset COWRIE_LEASE_LIB or point it to a valid {lease_name}"
+            )
+        if not _is_safe_shared_lib(p, require_owner_check=True):
+            raise PermissionError(
+                f"COWRIE_LEASE_LIB={env!r} rejected by safe shared-library check "
+                f"(must be a regular non-symlink file owned by current user or root, not world/foreign-group writable)"
+            )
+        lib = ctypes.CDLL(str(p))
+        missing = [sym for sym in _LEASE_REQUIRED_ABI_SYMBOLS if not hasattr(lib, sym)]
+        if missing:
+            raise RuntimeError(
+                f"COWRIE_LEASE_LIB={env!r} has an incompatible Cowrie Lease ABI "
+                f"(missing symbols: {', '.join(missing)}); rebuild libcowrie_lease"
+            )
+        return str(p), _configure_lease_lib(lib)
+
+    pkg_dir = Path(__file__).resolve().parent
+    lib_sibling_dir = Path(_LIB_PATH).resolve().parent
+    cargo_target = Path(os.environ.get("CARGO_TARGET_DIR", "/tmp/cowrie-cargo-target"))
+    ordered_candidates = [
+        (lib_sibling_dir / lease_name, False),
+        (pkg_dir / lease_name, False),
+        (cargo_target / "release" / lease_name, True),
+        (cargo_target / "debug" / lease_name, True),
+        (Path.home() / ".local" / "lib" / lease_name, False),
+        (Path("/usr/local/lib") / lease_name, False),
+    ]
+    seen_paths: set[str] = set()
+    for cand, req_owner in ordered_candidates:
+        cstr = str(cand)
+        if cstr in seen_paths:
+            continue
+        seen_paths.add(cstr)
+        if not _is_safe_shared_lib(cand, require_owner_check=req_owner):
+            continue
+        try:
+            lib = ctypes.CDLL(cstr)
+        except OSError:
+            continue
+        if all(hasattr(lib, sym) for sym in _LEASE_REQUIRED_ABI_SYMBOLS):
+            return cstr, _configure_lease_lib(lib)
+    return None, None
+
+
 _LIB_PATH, _LIB = _resolve_and_load_lib()
+_LEASE_LIB_PATH, _LEASE_LIB = _load_lease_lib()
 
 _LIB.cowrie_buf_free.argtypes = [CowrieBuf]
 _LIB.cowrie_err_name.argtypes = [ctypes.c_int]
@@ -262,6 +371,9 @@ _LIB.cowrie_sha256_hex.restype = ctypes.c_int
 _LIB.cowrie_model_fingerprint.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
 _LIB.cowrie_model_fingerprint.restype = ctypes.c_int
 
+_LIB.cowrie_model_fingerprint_full.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+_LIB.cowrie_model_fingerprint_full.restype = ctypes.c_int
+
 _LIB.cowrie_statepage_save_ext.argtypes = [
     ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
     ctypes.c_char_p, ctypes.c_uint16,
@@ -281,12 +393,27 @@ if _HAS_STATEPAGE_SAVE_EXT_OPTS:
     ]
     _LIB.cowrie_statepage_save_ext_opts.restype = ctypes.c_int
 
-_LIB.cowrie_statepage_open_full.argtypes = [
-    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-    ctypes.c_int, ctypes.c_int, ctypes.c_uint8,
-    ctypes.POINTER(ctypes.c_void_p),
+_LIB.cowrie_statepage_save_v2.argtypes = [
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.c_uint32, ctypes.c_uint8, ctypes.c_uint8,
+    ctypes.c_uint16, ctypes.c_uint8, ctypes.c_uint32,
+    ctypes.c_char_p,
+    ctypes.c_void_p, ctypes.c_size_t,
+    ctypes.c_uint8,
 ]
-_LIB.cowrie_statepage_open_full.restype = ctypes.c_int
+_LIB.cowrie_statepage_save_v2.restype = ctypes.c_int
+
+_LIB.cowrie_statepage_meta_v2.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_uint16),
+    ctypes.POINTER(ctypes.c_uint16),
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_char_p,
+]
+_LIB.cowrie_statepage_meta_v2.restype = ctypes.c_int
+
 _LIB.cowrie_statepage_open_strict.argtypes = [
     ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
     ctypes.c_int, ctypes.c_int, ctypes.c_uint8,
@@ -323,24 +450,45 @@ _LIB.cowrie_statepage_state_sha.argtypes = [ctypes.c_void_p]
 _LIB.cowrie_statepage_state_sha.restype = ctypes.c_char_p
 _LIB.cowrie_statepage_close.argtypes = [ctypes.c_void_p]
 
-_HAS_IVF = hasattr(_LIB, "cowrie_ivf_open")
-if _HAS_IVF:
-    _LIB.cowrie_ivf_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
-    _LIB.cowrie_ivf_open.restype = ctypes.c_int
-    _LIB.cowrie_ivf_search_trusted.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int8),
-        ctypes.c_size_t,
-        ctypes.c_size_t,
-        ctypes.c_size_t,
-        ctypes.c_float,
-        ctypes.POINTER(CowrieIvfHit),
-        ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_size_t),
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    _LIB.cowrie_ivf_search_trusted.restype = ctypes.c_int
-    _LIB.cowrie_ivf_close.argtypes = [ctypes.c_void_p]
+_LIB.cowrie_adapter_pack_verify_file.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.POINTER(ctypes.c_uint32),
+]
+_LIB.cowrie_adapter_pack_verify_file.restype = ctypes.c_int
+
+_LIB.cowrie_nonce_ledger_open.argtypes = [
+    ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_void_p)
+]
+_LIB.cowrie_nonce_ledger_open.restype = ctypes.c_int
+_LIB.cowrie_nonce_ledger_consume.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64
+]
+_LIB.cowrie_nonce_ledger_consume.restype = ctypes.c_int
+_LIB.cowrie_nonce_ledger_close.argtypes = [ctypes.c_void_p]
+
+_LIB.cowrie_frame_taint_new.argtypes = []
+_LIB.cowrie_frame_taint_new.restype = ctypes.c_void_p
+_LIB.cowrie_frame_taint_free.argtypes = [ctypes.c_void_p]
+_LIB.cowrie_frame_taint_push.argtypes = [ctypes.c_void_p]
+_LIB.cowrie_frame_taint_push.restype = ctypes.c_int
+_LIB.cowrie_frame_taint_record_cid.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_LIB.cowrie_frame_taint_record_cid.restype = ctypes.c_int
+_LIB.cowrie_frame_taint_pop.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+    ctypes.POINTER(ctypes.c_uint8),
+]
+_LIB.cowrie_frame_taint_pop.restype = ctypes.c_int
+_LIB.cowrie_frame_taint_commit.argtypes = [ctypes.c_void_p]
+_LIB.cowrie_frame_taint_commit.restype = ctypes.c_int
+_LIB.cowrie_frame_taint_is_tainted.argtypes = [ctypes.c_void_p]
+_LIB.cowrie_frame_taint_is_tainted.restype = ctypes.c_uint8
+_LIB.cowrie_frame_taint_live_root.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+_LIB.cowrie_frame_taint_live_root.restype = ctypes.c_int
+_LIB.cowrie_frame_taint_history_len.argtypes = [ctypes.c_void_p]
+_LIB.cowrie_frame_taint_history_len.restype = ctypes.c_size_t
 
 _LIB.cowrie_ed25519_pubkey.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
 _LIB.cowrie_ed25519_pubkey.restype = ctypes.c_int
@@ -374,35 +522,6 @@ _LIB.cowrie_cap_v2_verify.argtypes = [
     ctypes.c_uint64, ctypes.c_uint64,
 ]
 _LIB.cowrie_cap_v2_verify.restype = ctypes.c_int
-_LIB.cowrie_declassify_sign.argtypes = [
-    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint8, ctypes.c_uint64, ctypes.c_char_p
-]
-_LIB.cowrie_declassify_sign.restype = ctypes.c_int
-_LIB.cowrie_declassify_verify.argtypes = [
-    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint8, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_uint64
-]
-_LIB.cowrie_declassify_verify.restype = ctypes.c_int
-
-_HAS_LEASE_V1 = hasattr(_LIB, "cowrie_lease_v1_sign_json") and hasattr(_LIB, "cowrie_lease_v1_verify_json")
-if _HAS_LEASE_V1:
-    _LIB.cowrie_lease_v1_sign_json.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(CowrieBuf)
-    ]
-    _LIB.cowrie_lease_v1_sign_json.restype = ctypes.c_int
-    _LIB.cowrie_lease_v1_verify_json.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
-        ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64,
-    ]
-    _LIB.cowrie_lease_v1_verify_json.restype = ctypes.c_int
-_HAS_LEASE_CHECK_PATH = hasattr(_LIB, "cowrie_lease_check_path")
-if _HAS_LEASE_CHECK_PATH:
-    _LIB.cowrie_lease_check_path.argtypes = [
-        ctypes.c_char_p, ctypes.c_size_t,
-        ctypes.c_char_p, ctypes.c_size_t,
-        ctypes.c_char_p, ctypes.c_size_t,
-        ctypes.POINTER(CowrieBuf),
-    ]
-    _LIB.cowrie_lease_check_path.restype = ctypes.c_int
 
 _LIB.cowrie_wal_open.argtypes = [ctypes.c_char_p, ctypes.c_uint8, ctypes.POINTER(ctypes.c_void_p)]
 _LIB.cowrie_wal_open.restype = ctypes.c_int
@@ -425,36 +544,6 @@ _LIB.cowrie_wal_compact_shard.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctyp
 _LIB.cowrie_wal_compact_shard.restype = ctypes.c_int
 _LIB.cowrie_wal_close.argtypes = [ctypes.c_void_p]
 
-class CowrieZonedInput(ctypes.Structure):
-    _fields_ = [
-        ("primary_key", ctypes.c_int64),
-        ("secondary_val", ctypes.c_int64),
-        ("frame_data", ctypes.c_void_p),
-        ("frame_len", ctypes.c_size_t),
-    ]
-
-
-_HAS_ZONEMAP = hasattr(_LIB, "cowrie_zoned_open")
-if _HAS_ZONEMAP:
-    _LIB.cowrie_zoned_write.argtypes = [
-        ctypes.c_char_p, ctypes.POINTER(CowrieZonedInput), ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint32), ctypes.c_char_p
-    ]
-    _LIB.cowrie_zoned_write.restype = ctypes.c_int
-    _LIB.cowrie_zoned_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
-    _LIB.cowrie_zoned_open.restype = ctypes.c_int
-    _LIB.cowrie_zoned_query_keys.argtypes = [
-        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint8, ctypes.c_uint8,
-        ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)
-    ]
-    _LIB.cowrie_zoned_query_keys.restype = ctypes.c_int
-    _LIB.cowrie_zoned_query_secondary.argtypes = [
-        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint8, ctypes.c_uint8,
-        ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)
-    ]
-    _LIB.cowrie_zoned_query_secondary.restype = ctypes.c_int
-    _LIB.cowrie_zoned_close.argtypes = [ctypes.c_void_p]
-
 
 def _check(rc: int):
     if rc != 0:
@@ -471,6 +560,40 @@ def _take_buf(buf: CowrieBuf) -> bytes:
         _LIB.cowrie_buf_free(buf)
 
 
+def _take_lease_buf(buf: CowrieBuf, lease_lib: Any) -> bytes:
+    try:
+        if buf.len == 0:
+            return b""
+        return ctypes.string_at(buf.data, buf.len)
+    finally:
+        if lease_lib is not None and hasattr(lease_lib, "cowrie_lease_buf_free"):
+            lease_lib.cowrie_lease_buf_free(buf)
+        else:
+            _LIB.cowrie_buf_free(buf)
+
+
+def _bytes_view_ptr(state_bytes):
+    if isinstance(state_bytes, bytes):
+        nbytes = len(state_bytes)
+        keepalive = state_bytes
+        ptr = ctypes.cast(ctypes.c_char_p(keepalive), ctypes.c_void_p) if nbytes > 0 else ctypes.c_void_p(0)
+        return keepalive, ptr, nbytes
+    if isinstance(state_bytes, bytearray):
+        nbytes = len(state_bytes)
+        keepalive = (ctypes.c_uint8 * nbytes).from_buffer(state_bytes) if nbytes > 0 else None
+        ptr = ctypes.cast(keepalive, ctypes.c_void_p) if keepalive is not None else ctypes.c_void_p(0)
+        return keepalive, ptr, nbytes
+    mv = memoryview(state_bytes)
+    nbytes = mv.nbytes
+    if nbytes == 0:
+        return None, ctypes.c_void_p(0), 0
+    if not mv.readonly and mv.c_contiguous:
+        keepalive = (ctypes.c_uint8 * nbytes).from_buffer(mv)
+        return keepalive, ctypes.cast(keepalive, ctypes.c_void_p), nbytes
+    raw_copy = mv.tobytes()
+    return raw_copy, ctypes.cast(ctypes.c_char_p(raw_copy), ctypes.c_void_p), nbytes
+
+
 def has_shani() -> bool:
     return bool(_LIB.cowrie_has_shani())
 
@@ -483,10 +606,35 @@ def sha256_hex(data: bytes) -> str:
 
 
 def fingerprint_model(path: str) -> str:
+    """Fast non-cryptographic strided cache key over a model weights file (use `fingerprint_model_full` for cryptographic binding)."""
     out = ctypes.create_string_buffer(65)
-    rc = _LIB.cowrie_model_fingerprint(path.encode("utf-8"), out)
+    rc = _LIB.cowrie_model_fingerprint(os.fsencode(path), out)
     _check(rc)
     return out.value.decode("ascii")
+
+
+def fingerprint_model_full(path: str) -> str:
+    """Cached 100% full-file SHA-256 fingerprint of a model weights file (`O_NOFOLLOW`, stat-keyed process cache)."""
+    out = ctypes.create_string_buffer(65)
+    rc = _LIB.cowrie_model_fingerprint_full(os.fsencode(path), out)
+    _check(rc)
+    return out.value.decode("ascii")
+
+
+@dataclass(frozen=True)
+class StatePageMetaV2:
+    """CWSP v2 extended header metadata (Lifetime I Tier-2 Minsky Hibernation)."""
+
+    layout_ver: int
+    geom_flags: int
+    kv_shared_layers: int
+    swa_kv_cap_tokens: int
+    has_taint_root: bool
+    taint_root: Optional[bytes]
+
+    @property
+    def taint_root_hex(self) -> Optional[str]:
+        return self.taint_root.hex() if self.taint_root is not None else None
 
 
 def save_statepage(
@@ -501,27 +649,8 @@ def save_statepage(
     layout_ver: int = 0,
     durable: Optional[bool] = None,
 ):
-    keepalive = None
-    if isinstance(state_bytes, bytes):
-        nbytes = len(state_bytes)
-        keepalive = state_bytes
-        ptr = ctypes.cast(ctypes.c_char_p(keepalive), ctypes.c_void_p) if nbytes > 0 else ctypes.c_void_p(0)
-    elif isinstance(state_bytes, bytearray):
-        nbytes = len(state_bytes)
-        keepalive = (ctypes.c_uint8 * nbytes).from_buffer(state_bytes) if nbytes > 0 else None
-        ptr = ctypes.cast(keepalive, ctypes.c_void_p) if keepalive is not None else ctypes.c_void_p(0)
-    else:
-        mv = memoryview(state_bytes)
-        nbytes = mv.nbytes
-        if nbytes == 0:
-            ptr = ctypes.c_void_p(0)
-        elif not mv.readonly and mv.c_contiguous:
-            keepalive = (ctypes.c_uint8 * nbytes).from_buffer(mv)
-            ptr = ctypes.cast(keepalive, ctypes.c_void_p)
-        else:
-            raw_copy = mv.tobytes()
-            keepalive = raw_copy
-            ptr = ctypes.cast(ctypes.c_char_p(keepalive), ctypes.c_void_p)
+    keepalive, ptr, nbytes = _bytes_view_ptr(state_bytes)
+    _ = keepalive
     if durable is not None and _HAS_STATEPAGE_SAVE_EXT_OPTS:
         rc = _LIB.cowrie_statepage_save_ext_opts(
             path.encode("utf-8"),
@@ -549,6 +678,52 @@ def save_statepage(
             ptr,
             nbytes,
         )
+    _check(rc)
+
+
+def save_statepage_v2(
+    path: str,
+    model_sha: str,
+    doc_cid: str,
+    ctx_tokens: int,
+    state_bytes,
+    *,
+    runtime_id: str = "",
+    kv_quant: int = KV_FP16,
+    ssm_dtype: int = SSM_FP16,
+    geom_flags: int = 0,
+    kv_shared_layers: int = 0,
+    swa_kv_cap_tokens: int = 0,
+    taint_root: Optional[bytes | str] = None,
+    durable: bool = True,
+) -> None:
+    """Atomically write a CWSP v2 (`plane_a_len=308`, `layout_ver=2`) 16 KB-aligned StatePage."""
+    taint_ptr = None
+    eff_geom = int(geom_flags)
+    if taint_root is not None:
+        tr_bytes = bytes.fromhex(taint_root) if isinstance(taint_root, str) else bytes(taint_root)
+        if len(tr_bytes) != 32:
+            raise ValueError(f"taint_root must be exactly 32 bytes, got {len(tr_bytes)}")
+        taint_ptr = tr_bytes
+        eff_geom |= CWSP_GEOM_HAS_TAINT_ROOT
+    keepalive, ptr, nbytes = _bytes_view_ptr(state_bytes)
+    _ = keepalive
+    rc = _LIB.cowrie_statepage_save_v2(
+        path.encode("utf-8"),
+        model_sha.encode("ascii"),
+        doc_cid.encode("ascii"),
+        runtime_id.encode("ascii") if runtime_id else None,
+        int(ctx_tokens),
+        int(kv_quant),
+        int(ssm_dtype),
+        eff_geom,
+        int(kv_shared_layers),
+        int(swa_kv_cap_tokens),
+        taint_ptr,
+        ptr,
+        nbytes,
+        1 if durable else 0,
+    )
     _check(rc)
 
 
@@ -594,6 +769,37 @@ class MappedStatePageView:
         if self._carr is None:
             raise ValueError("MappedStatePageView is closed")
         return memoryview(self._carr).toreadonly()
+
+    def meta_v2(self) -> StatePageMetaV2:
+        """Read CWSP v2 geometry & optional taint-root metadata from this open StatePage handle."""
+        if not getattr(self, "_h", None) or not self._h.value:
+            raise ValueError("MappedStatePageView is closed")
+        layout_ver = ctypes.c_uint16(0)
+        geom_flags = ctypes.c_uint16(0)
+        kv_shared_layers = ctypes.c_uint8(0)
+        swa_kv_cap_tokens = ctypes.c_uint32(0)
+        has_taint_root = ctypes.c_uint8(0)
+        taint_root_buf = ctypes.create_string_buffer(32)
+        _check(
+            _LIB.cowrie_statepage_meta_v2(
+                self._h,
+                ctypes.byref(layout_ver),
+                ctypes.byref(geom_flags),
+                ctypes.byref(kv_shared_layers),
+                ctypes.byref(swa_kv_cap_tokens),
+                ctypes.byref(has_taint_root),
+                taint_root_buf,
+            )
+        )
+        has_tr = bool(has_taint_root.value)
+        return StatePageMetaV2(
+            layout_ver=int(layout_ver.value),
+            geom_flags=int(geom_flags.value),
+            kv_shared_layers=int(kv_shared_layers.value),
+            swa_kv_cap_tokens=int(swa_kv_cap_tokens.value),
+            has_taint_root=has_tr,
+            taint_root=taint_root_buf.raw if has_tr else None,
+        )
 
     def close(self):
         if getattr(self, "_h", None) and self._h.value:
@@ -746,27 +952,106 @@ def verify_evidence_bundle(
     return json.loads(_take_buf(buf).decode("utf-8"))
 
 
-def sign_declassification(seed_32: bytes, target_cid_34: bytes, action: str, expiry_unix: int) -> bytes:
-    if not isinstance(seed_32, (bytes, bytearray)) or len(seed_32) != 32:
-        raise ValueError("seed_32 must be exactly 32 bytes")
-    if not isinstance(target_cid_34, (bytes, bytearray)) or len(target_cid_34) != 34:
-        raise ValueError("target_cid_34 must be exactly 34 bytes")
-    act_code = _validate_action_and_u64(action, expiry_unix)
-    out = ctypes.create_string_buffer(64)
-    _check(_LIB.cowrie_declassify_sign(bytes(seed_32), bytes(target_cid_34), act_code, expiry_unix, out))
-    return out.raw
+def verify_adapter_pack(path: str, expected_base_model_sha: str) -> Dict[str, Any]:
+    """Verify a Lifetime III read-only CWRF (`flags=0`) NVMe adapter pack against `expected_base_model_sha`."""
+    if not isinstance(expected_base_model_sha, str):
+        raise ValueError("expected_base_model_sha must be a str")
+    root_buf = ctypes.create_string_buffer(34)
+    tensor_count = ctypes.c_uint32(0)
+    _check(
+        _LIB.cowrie_adapter_pack_verify_file(
+            os.fsencode(path),
+            expected_base_model_sha.encode("ascii"),
+            root_buf,
+            ctypes.byref(tensor_count),
+        )
+    )
+    return {
+        "merkle_root": root_buf.raw,
+        "merkle_root_hex": root_buf.raw.hex(),
+        "tensor_count": int(tensor_count.value),
+    }
 
 
-def verify_declassification(pubkey_32: bytes, target_cid_34: bytes, action: str, expiry_unix: int, sig_64: bytes, now_unix: int) -> bool:
-    if not isinstance(pubkey_32, (bytes, bytearray)) or len(pubkey_32) != 32:
-        raise ValueError("pubkey_32 must be exactly 32 bytes")
-    if not isinstance(target_cid_34, (bytes, bytearray)) or len(target_cid_34) != 34:
-        raise ValueError("target_cid_34 must be exactly 34 bytes")
-    if not isinstance(sig_64, (bytes, bytearray)) or len(sig_64) != 64:
-        raise ValueError("sig_64 must be exactly 64 bytes")
-    act_code = _validate_action_and_u64(action, expiry_unix, now_unix)
-    rc = _LIB.cowrie_declassify_verify(bytes(pubkey_32), bytes(target_cid_34), act_code, expiry_unix, bytes(sig_64), now_unix)
-    return rc == 0
+class FrameTaintScope:
+    """Two-Level Physical Quarantine frame-taint stack backed by audited Rust `libcowrie_core`."""
+
+    def __init__(self) -> None:
+        h = _LIB.cowrie_frame_taint_new()
+        if not h:
+            raise MemoryError("cowrie_frame_taint_new returned NULL")
+        self._h = ctypes.c_void_p(h)
+
+    def _require_open(self) -> ctypes.c_void_p:
+        if not getattr(self, "_h", None) or not self._h.value:
+            raise ValueError("FrameTaintScope is closed")
+        return self._h
+
+    def push(self) -> None:
+        _check(_LIB.cowrie_frame_taint_push(self._require_open()))
+
+    def record(self, cid_34: bytes | str) -> None:
+        cb = bytes.fromhex(cid_34) if isinstance(cid_34, str) else bytes(cid_34)
+        if len(cb) != 34:
+            raise ValueError(f"cid_34 must be exactly 34 bytes, got {len(cb)}")
+        _check(_LIB.cowrie_frame_taint_record_cid(self._require_open(), cb))
+
+    record_cid = record
+
+    def pop(
+        self,
+        cap_empty: bool = True,
+        regs_clean: bool = True,
+        world_clean: bool = True,
+        budget_isolated: bool = False,
+        handle_opaque: bool = False,
+    ) -> int:
+        verdict = ctypes.c_uint8(0)
+        _check(
+            _LIB.cowrie_frame_taint_pop(
+                self._require_open(),
+                1 if cap_empty else 0,
+                1 if regs_clean else 0,
+                1 if world_clean else 0,
+                1 if budget_isolated else 0,
+                1 if handle_opaque else 0,
+                ctypes.byref(verdict),
+            )
+        )
+        return int(verdict.value)
+
+    def commit(self) -> None:
+        _check(_LIB.cowrie_frame_taint_commit(self._require_open()))
+
+    def is_tainted(self) -> bool:
+        return bool(_LIB.cowrie_frame_taint_is_tainted(self._require_open()))
+
+    def live_root(self) -> bytes:
+        out_32 = ctypes.create_string_buffer(32)
+        _check(_LIB.cowrie_frame_taint_live_root(self._require_open(), out_32, None))
+        return out_32.raw
+
+    def live_root_cid(self) -> bytes:
+        out_34 = ctypes.create_string_buffer(34)
+        _check(_LIB.cowrie_frame_taint_live_root(self._require_open(), None, out_34))
+        return out_34.raw
+
+    def history_len(self) -> int:
+        return int(_LIB.cowrie_frame_taint_history_len(self._require_open()))
+
+    def close(self) -> None:
+        if getattr(self, "_h", None) and self._h.value:
+            _LIB.cowrie_frame_taint_free(self._h)
+            self._h = ctypes.c_void_p()
+
+    def __enter__(self) -> "FrameTaintScope":
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
 
 
 class Wal:
@@ -812,111 +1097,6 @@ class Wal:
     def close(self):
         if getattr(self, "_h", None) and self._h.value:
             _LIB.cowrie_wal_close(self._h)
-            self._h = ctypes.c_void_p()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.close()
-
-    def __del__(self):
-        self.close()
-
-
-def write_zoned_shard(path: str, records):
-    """Write `(primary_key, secondary_val, frame_bytes)` records into a 16 KB `CWZM` shard."""
-    if not _HAS_ZONEMAP:
-        raise NotImplementedError("libcowrie_core was built without the `zonemap` feature")
-    n = len(records)
-    arr = (CowrieZonedInput * n)()
-    keepalive = []
-    for i, (pk, sec, fb) in enumerate(records):
-        buf = ctypes.create_string_buffer(fb, len(fb))
-        keepalive.append(buf)
-        arr[i].primary_key = int(pk)
-        arr[i].secondary_val = int(sec)
-        arr[i].frame_data = ctypes.cast(buf, ctypes.c_void_p)
-        arr[i].frame_len = len(fb)
-    tot = ctypes.c_uint64(0)
-    pages = ctypes.c_uint32(0)
-    root = ctypes.create_string_buffer(34)
-    _check(_LIB.cowrie_zoned_write(path.encode("utf-8"), arr, n, ctypes.byref(tot), ctypes.byref(pages), root))
-    return int(tot.value), int(pages.value), root.raw
-
-
-class ZonedShard:
-    """16 KB page-targeted Zone-Map shard reader (`CWZM`) over C-ABI."""
-
-    def __init__(self, path: str):
-        if not _HAS_ZONEMAP:
-            raise NotImplementedError("libcowrie_core was built without the `zonemap` feature")
-        self._h = ctypes.c_void_p()
-        _check(_LIB.cowrie_zoned_open(path.encode("utf-8"), ctypes.byref(self._h)))
-
-    def query_keys(self, lo: int, hi: int, trusted_only: bool = True, verify_merkle: bool = True):
-        cnt = ctypes.c_size_t(0)
-        bread = ctypes.c_size_t(0)
-        _check(_LIB.cowrie_zoned_query_keys(
-            self._h, lo, hi, 1 if trusted_only else 0, 1 if verify_merkle else 0,
-            ctypes.byref(cnt), ctypes.byref(bread)
-        ))
-        return int(cnt.value), int(bread.value)
-
-    def query_secondary(self, lo: int, hi: int, trusted_only: bool = True, verify_merkle: bool = True):
-        cnt = ctypes.c_size_t(0)
-        bread = ctypes.c_size_t(0)
-        _check(_LIB.cowrie_zoned_query_secondary(
-            self._h, lo, hi, 1 if trusted_only else 0, 1 if verify_merkle else 0,
-            ctypes.byref(cnt), ctypes.byref(bread)
-        ))
-        return int(cnt.value), int(bread.value)
-
-    def close(self):
-        if getattr(self, "_h", None) and self._h.value:
-            _LIB.cowrie_zoned_close(self._h)
-            self._h = ctypes.c_void_p()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.close()
-
-    def __del__(self):
-        self.close()
-
-
-class IvfIndex:
-    """Zero-copy out-of-core co-located 16 KB IVF-INT8 (`CWIV`) reader via C-ABI."""
-
-    def __init__(self, path: str):
-        if not _HAS_IVF:
-            raise NotImplementedError("libcowrie_core was built without the `ivf` feature")
-        self._h = ctypes.c_void_p()
-        rc = _LIB.cowrie_ivf_open(path.encode("utf-8"), ctypes.byref(self._h))
-        _check(rc)
-
-    def search_trusted(self, query_i8: Sequence[int], nprobe: int = 16, top_k: int = 20, conf_thresh: float = 0.0):
-        dim = len(query_i8)
-        q_arr = (ctypes.c_int8 * dim)(*query_i8)
-        hits_arr = (CowrieIvfHit * top_k)()
-        n_out = ctypes.c_size_t(0)
-        b_out = ctypes.c_size_t(0)
-        rc = _LIB.cowrie_ivf_search_trusted(
-            self._h, q_arr, dim, nprobe, top_k, conf_thresh,
-            hits_arr, top_k, ctypes.byref(n_out), ctypes.byref(b_out)
-        )
-        _check(rc)
-        hits: List[dict] = []
-        for i in range(n_out.value):
-            h = hits_arr[i]
-            hits.append({"orig_id": int(h.orig_id), "score": float(h.score), "conf": float(h.conf), "auth": int(h.auth)})
-        return hits, int(b_out.value)
-
-    def close(self):
-        if getattr(self, "_h", None) and self._h.value:
-            _LIB.cowrie_ivf_close(self._h)
             self._h = ctypes.c_void_p()
 
     def __enter__(self):
@@ -1267,88 +1447,25 @@ def verify_capability_v2(
 
 
 class DurableNonceLedger:
-    """Single-use nonce ledger wire-compatible with Rust `NonceLedger` (`CWNL0002`, `0600`, `O_NOFOLLOW`, `fsync`),
-    with skew-guarded expiry pruning (`expiry + MAX_CLOCK_SKEW_SECS < now`) and crash-safe atomic compaction."""
+    """Single-use nonce ledger backed directly by Rust `CWNL0002` C-ABI (`cowrie_nonce_ledger_*`)
+    when `path` is provided, with a lightweight in-memory dict fallback for `path=None` tests."""
 
     _PRUNE_INTERVAL = 256
-    _COMPACT_MIN_DEAD = 256
 
     def __init__(self, path: Optional[str] = None, *, now_unix: Optional[int] = None):
         self.path = Path(path) if path else None
+        self._h = ctypes.c_void_p()
         self._seen: dict[bytes, int] = {}
-        self._fd: Optional[int] = None
-        self._disk_records: int = 0
         self._consume_ops: int = 0
         if self.path is not None:
             now = int(time.time()) if now_unix is None else int(now_unix)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(self.path), flags, 0o600)
-            pruned_on_load = 0
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077) != 0:
-                    raise CowrieError("ERR_INVALID_CONTRACT", 27)
-                raw = b""
-                while True:
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
-                        break
-                    raw += chunk
-                if not raw:
-                    os.write(fd, _NONCE_LEDGER_MAGIC)
-                    os.fsync(fd)
-                else:
-                    if len(raw) < len(_NONCE_LEDGER_MAGIC) or raw[:8] != _NONCE_LEDGER_MAGIC:
-                        raise CowrieError("ERR_BAD_MAGIC", 2)
-                    body = raw[8:]
-                    if len(body) % _NONCE_RECORD_BYTES != 0:
-                        raise CowrieError("ERR_TRUNCATED", 1)
-                    for off in range(0, len(body), _NONCE_RECORD_BYTES):
-                        self._disk_records += 1
-                        nonce_b = body[off : off + 16]
-                        (exp,) = struct.unpack("<Q", body[off + 16 : off + 24])
-                        if now > 0 and exp + MAX_CLOCK_SKEW_SECS < now:
-                            pruned_on_load += 1
-                            continue
-                        prev_exp = self._seen.get(nonce_b, 0)
-                        if exp >= prev_exp:
-                            self._seen[nonce_b] = exp
-                self._fd = fd
-            except Exception:
-                os.close(fd)
-                raise
-            if pruned_on_load > 0:
-                self._rewrite_atomic()
-
-    def _rewrite_atomic(self) -> None:
-        if self.path is None:
-            return
-        tmp_path = self.path.parent / f".{self.path.name}.{os.getpid()}.{time.time_ns()}.tmp"
-        tflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        tfd = os.open(str(tmp_path), tflags, 0o600)
-        try:
-            os.write(tfd, _NONCE_LEDGER_MAGIC)
-            for nb, exp in self._seen.items():
-                os.write(tfd, nb + struct.pack("<Q", int(exp)))
-            os.fsync(tfd)
-        except Exception:
-            os.close(tfd)
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        os.close(tfd)
-        os.replace(str(tmp_path), str(self.path))
-        if self._fd is not None:
-            os.close(self._fd)
-        rflags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        self._fd = os.open(str(self.path), rflags, 0o600)
-        os.lseek(self._fd, 0, os.SEEK_END)
-        self._disk_records = len(self._seen)
+            if now < 0 or now > _U64_MAX:
+                raise ValueError(f"Timestamp out of uint64 range: {now!r}")
+            _check(_LIB.cowrie_nonce_ledger_open(os.fsencode(str(self.path)), now, ctypes.byref(self._h)))
 
     def prune_expired(self, now_unix: Optional[int] = None) -> int:
+        if self.path is not None:
+            return 0
         now = int(time.time()) if now_unix is None else int(now_unix)
         if now <= 0:
             return 0
@@ -1357,47 +1474,56 @@ class DurableNonceLedger:
             nb: exp for nb, exp in self._seen.items()
             if exp + MAX_CLOCK_SKEW_SECS >= now
         }
-        removed = before - len(self._seen)
-        if self._fd is not None:
-            dead = max(0, self._disk_records - len(self._seen))
-            if dead >= self._COMPACT_MIN_DEAD and dead * 2 >= self._disk_records:
-                self._rewrite_atomic()
-        return removed
-
-    def compact(self, now_unix: Optional[int] = None) -> int:
-        removed = self.prune_expired(now_unix)
-        if self._fd is not None and self._disk_records != len(self._seen):
-            self._rewrite_atomic()
-        return removed
+        return before - len(self._seen)
 
     def __len__(self) -> int:
+        if self.path is not None:
+            raise NotImplementedError("__len__() is only available for in-memory DurableNonceLedger(None)")
         return len(self._seen)
 
     def contains(self, nonce_16: bytes) -> bool:
+        if self.path is not None:
+            raise NotImplementedError(
+                "contains() is only available for in-memory DurableNonceLedger(None); "
+                "use consume() or try_consume() for Rust-backed CWNL0002 ledgers"
+            )
         return bytes(nonce_16) in self._seen
 
-    def consume(self, nonce_16: bytes, expiry_unix: int) -> None:
+    def consume(self, nonce_16: bytes, expiry_unix: int, now_unix: Optional[int] = None) -> None:
         nb = bytes(nonce_16)
-        if len(nb) != 16 or nb == bytes(16) or nb in self._seen:
+        if len(nb) != 16 or nb == bytes(16):
+            raise CowrieError("ERR_AUTH_MAC_MISMATCH", 32)
+        exp = int(expiry_unix)
+        if exp < 0 or exp > _U64_MAX:
+            raise ValueError(f"Expiry out of uint64 range: {expiry_unix!r}")
+        now = int(time.time()) if now_unix is None else int(now_unix)
+        if now < 0 or now > _U64_MAX:
+            raise ValueError(f"Timestamp out of uint64 range: {now_unix!r}")
+        if self.path is not None:
+            if not getattr(self, "_h", None) or not self._h.value:
+                raise ValueError("DurableNonceLedger is closed")
+            _check(_LIB.cowrie_nonce_ledger_consume(self._h, nb, exp, now))
+            return
+        if nb in self._seen:
             raise CowrieError("ERR_AUTH_MAC_MISMATCH", 32)
         self._consume_ops += 1
-        if self._consume_ops % self._PRUNE_INTERVAL == 0:
-            now_wall = int(time.time())
-            if now_wall > 0 and int(expiry_unix) + DEFAULT_MAX_CAP_TTL_SECS >= now_wall:
-                self.prune_expired(now_wall)
-        if self._fd is not None:
-            rec = nb + struct.pack("<Q", int(expiry_unix))
-            os.write(self._fd, rec)
-            os.fsync(self._fd)
-            self._disk_records += 1
-        self._seen[nb] = int(expiry_unix)
+        if self._consume_ops % self._PRUNE_INTERVAL == 0 and now > 0 and exp + DEFAULT_MAX_CAP_TTL_SECS >= now:
+            self.prune_expired(now)
+        self._seen[nb] = exp
+
+    def try_consume(self, nonce_16: bytes, expiry_unix: int, now_unix: Optional[int] = None) -> bool:
+        try:
+            self.consume(nonce_16, expiry_unix, now_unix=now_unix)
+            return True
+        except CowrieError as exc:
+            if exc.rc == 32:
+                return False
+            raise
 
     def close(self) -> None:
-        if self._fd is not None:
-            try:
-                os.close(self._fd)
-            finally:
-                self._fd = None
+        if getattr(self, "_h", None) and self._h.value:
+            _LIB.cowrie_nonce_ledger_close(self._h)
+            self._h = ctypes.c_void_p()
 
     def __enter__(self):
         return self
@@ -1407,127 +1533,6 @@ class DurableNonceLedger:
 
     def __del__(self):
         self.close()
-
-
-class StatelessChallengeVerifier:
-    """O(1)-memory verifier-issued challenge-nonce V2 verifier (replay impossible by construction)."""
-
-    def __init__(self, verifier_secret_32: Optional[bytes] = None):
-        sec = os.urandom(32) if verifier_secret_32 is None else bytes(verifier_secret_32)
-        if len(sec) != 32:
-            raise ValueError("verifier_secret_32 must be 32 bytes")
-        self._secret = sec
-        self._epoch = 0
-        self._active: Optional[Dict[str, Any]] = None
-
-    def _binding_mac(
-        self, epoch: int, issued_at: int, expiry: int,
-        tool_name: str, args_hash_32: bytes, destination: str, session_id: str,
-    ) -> bytes:
-        tb = tool_name.encode("utf-8")
-        db = destination.encode("utf-8")
-        sb = session_id.encode("utf-8")
-        msg = (
-            _CHALLENGE_V2_DOMAIN
-            + struct.pack("<QQQ", epoch, issued_at, expiry)
-            + args_hash_32
-            + struct.pack("<I", len(tb)) + tb
-            + struct.pack("<I", len(db)) + db
-            + struct.pack("<I", len(sb)) + sb
-        )
-        return _hmac.new(self._secret, msg, hashlib.sha256).digest()
-
-    def issue_challenge(
-        self,
-        tool_name: str,
-        args: Any,
-        destination: str,
-        session_id: str,
-        *,
-        now_unix: Optional[int] = None,
-        ttl_secs: int = 60,
-    ) -> Dict[str, Any]:
-        if not tool_name or not destination or not session_id:
-            raise ValueError("tool_name, destination, and session_id must be non-empty")
-        now = int(time.time()) if now_unix is None else int(now_unix)
-        ttl = max(1, min(int(ttl_secs), DEFAULT_MAX_CAP_TTL_SECS))
-        exp = now + ttl
-        ahash = bytes(args) if isinstance(args, (bytes, bytearray)) and len(args) == 32 else canonical_args_hash(args)
-        self._epoch += 1
-        mac = self._binding_mac(self._epoch, now, exp, tool_name, ahash, destination, session_id)
-        nonce = bytearray(mac[:16])
-        if nonce == bytes(16):
-            nonce[0] = 1
-        chal = {
-            "epoch": self._epoch,
-            "nonce": bytes(nonce),
-            "nonce_hex": bytes(nonce).hex(),
-            "issued_at": now,
-            "expiry": exp,
-            "args_hash": ahash,
-            "args_hash_hex": ahash.hex(),
-            "binding_mac": mac,
-        }
-        self._active = chal
-        return {
-            "epoch": chal["epoch"],
-            "nonce": chal["nonce_hex"],
-            "issued_at": chal["issued_at"],
-            "expiry": chal["expiry"],
-            "args_hash": chal["args_hash_hex"],
-        }
-
-    def verify_and_consume(
-        self,
-        pubkey_32: bytes,
-        token: Dict[str, Any],
-        *,
-        expected_target_cid_34: bytes,
-        expected_action: str,
-        expected_tool_name: str,
-        expected_args: Any,
-        expected_destination: str,
-        expected_session_id: str,
-        now_unix: Optional[int] = None,
-        max_ttl_secs: int = DEFAULT_MAX_CAP_TTL_SECS,
-    ) -> bool:
-        chal = self._active
-        self._active = None  # Burn immediately on verification attempt (O(1) single-use!)
-        self._epoch += 1
-        if chal is None:
-            return False
-        now = int(time.time()) if now_unix is None else int(now_unix)
-        if now > chal["expiry"]:
-            return False
-        try:
-            tok_nonce = bytes.fromhex(str(token.get("nonce", "")))
-        except (ValueError, TypeError):
-            return False
-        if not _hmac.compare_digest(tok_nonce, chal["nonce"]):
-            return False
-        ahash = (
-            bytes(expected_args)
-            if isinstance(expected_args, (bytes, bytearray)) and len(expected_args) == 32
-            else canonical_args_hash(expected_args)
-        )
-        recomputed = self._binding_mac(
-            chal["epoch"], chal["issued_at"], chal["expiry"],
-            expected_tool_name, ahash, expected_destination, expected_session_id,
-        )
-        if not _hmac.compare_digest(recomputed, chal["binding_mac"]):
-            return False
-        return verify_capability_v2(
-            pubkey_32,
-            token,
-            expected_target_cid_34=expected_target_cid_34,
-            expected_action=expected_action,
-            expected_tool_name=expected_tool_name,
-            expected_args=ahash,
-            expected_destination=expected_destination,
-            expected_session_id=expected_session_id,
-            now_unix=now,
-            max_ttl_secs=max_ttl_secs,
-        )
 
 
 _SECRET_PATH_SEGMENTS = frozenset({
@@ -1631,33 +1636,46 @@ def is_secret_path(raw: str, allowlist: Sequence[str] = ()) -> bool:
     if unescaped is not None:
         candidates.append(unescaped)
         candidates.append(os.path.normpath(unescaped))
-    resolved = os.path.normpath(expanded)
+    resolved_probes: List[str] = []
     for probe in ([expanded, unescaped] if unescaped is not None else [expanded]):
         try:
             real = os.path.realpath(probe)
             candidates.append(real)
-            resolved = real
+            resolved_probes.append(os.path.normpath(real))
         except OSError:
-            pass
+            resolved_probes.append(os.path.normpath(probe))
     if not any(_path_looks_secret(c) for c in candidates):
         return False
-    resolved_norm = os.path.normpath(resolved)
-    for a in allowlist:
-        a_str = str(a).strip()
-        if not a_str:
-            continue
-        a_real = os.path.normpath(os.path.realpath(_expand_home_prefix(a_str)))
-        a_trimmed = a_real.rstrip("/")
-        if not a_trimmed:
-            # Refuse "/" root wildcard in allowlist!
-            continue
-        if resolved_norm == a_real or resolved_norm.startswith(a_trimmed + "/"):
-            return False
-    return True
+
+    def _check_allow(cand_norm: str) -> bool:
+        for a in allowlist:
+            a_str = str(a).strip()
+            if not a_str:
+                continue
+            a_real = os.path.normpath(os.path.realpath(_expand_home_prefix(a_str)))
+            a_trimmed = a_real.rstrip("/")
+            if not a_trimmed:
+                # Refuse "/" root wildcard in allowlist!
+                continue
+            if cand_norm == a_real or cand_norm.startswith(a_trimmed + "/"):
+                return True
+        return False
+
+    # Permit ONLY if EVERY resolved canonical probe is explicitly allowlisted.
+    return not (resolved_probes and all(_check_allow(rp) for rp in resolved_probes))
 
 
-def find_secret_path(args: Any, allowlist: Sequence[str] = ()) -> Optional[str]:
-    """Recursively inspect tool arguments for any secret path (direct, URI, symlink, or shell token)."""
+def find_secret_path(
+    args: Any,
+    allowlist: Sequence[str] = (),
+    *,
+    skip_top_control_keys: bool = True,
+) -> Optional[str]:
+    """Recursively inspect tool arguments for any secret path (direct, URI, symlink, or shell token).
+
+    Cowrie control keys (`_cowrie_cap_v2`, `_cowrie_declassify`, `_cowrie_parents`) are skipped ONLY
+    at top-level depth 0 when `skip_top_control_keys=True`, never inside nested dicts or lists.
+    """
     if isinstance(args, str):
         if is_secret_path(args, allowlist):
             return args
@@ -1688,33 +1706,74 @@ def find_secret_path(args: Any, allowlist: Sequence[str] = ()) -> Optional[str]:
         return None
     if isinstance(args, (list, tuple)):
         for item in args:
-            hit = find_secret_path(item, allowlist)
+            hit = find_secret_path(item, allowlist, skip_top_control_keys=False)
             if hit is not None:
                 return hit
         return None
     if isinstance(args, dict):
         for k, v in args.items():
-            if str(k) in _COWRIE_CONTROL_KEYS:
+            if skip_top_control_keys and str(k) in _COWRIE_CONTROL_KEYS:
                 continue
-            hit = find_secret_path(v, allowlist)
+            hit = find_secret_path(v, allowlist, skip_top_control_keys=False)
             if hit is not None:
                 return hit
         return None
     return None
 
 
-def canonicalize_a2_split(frame: bytes, *, max_chars: int = 1800) -> Dict[str, Any]:
+def _strip_clean_handle_banner(compact_r2: str) -> str:
+    """Strip volatile leading `[@handle|...]` banner from clean (untainted) R2-Compact output
+    so identical static content shares a deterministic byte prefix across runs."""
+    if compact_r2.startswith("[@"):
+        nl = compact_r2.find("\n")
+        if nl >= 0 and "]" in compact_r2[:nl]:
+            return compact_r2[nl + 1 :]
+    return compact_r2
+
+
+def canonicalize_a2_split(
+    frame: bytes,
+    *,
+    max_chars: int = 1800,
+    volatile_keys: Sequence[str] = (),
+) -> Dict[str, Any]:
     """A2-Split canonicalization over a verified COWR frame preserving authority and sticky `0x80` taint.
 
     Even for payloads `< 16 KB` or `< 2 KB`, taint metadata (`authority`, `tainted`, `cid_hex`) and
     Mealy fencing are irrevocably preserved across both the canonical static prefix and dynamic slice.
+    When `volatile_keys` is specified on a JSON-object frame, matching top-level keys are moved into
+    `volatile_trailer` so `static_prefix` remains KV-cache stable; clean frames strip the per-CID
+    `[@handle|...]` banner from `static_prefix` while tainted frames preserve the full Mealy fence.
     """
     ver = verify_frame(frame)
     auth = ver["authority"]
     tainted = is_tainted(auth)
     cid_hex = ver["cid"].hex()
     handle = alpha_handle(ver["cid"])
-    static_r2 = project_lens(frame, "r2") if tainted else project_r2_compact(frame)
+
+    vol_set = {str(k) for k in volatile_keys}
+    volatile_trailer = ""
+    static_source_frame = frame
+    if vol_set:
+        try:
+            decoded_obj = json.loads(decode_to_json(frame))
+        except (ValueError, CowrieError):
+            decoded_obj = None
+        if isinstance(decoded_obj, dict):
+            static_obj = {k: v for k, v in decoded_obj.items() if k not in vol_set}
+            volatile_obj = {k: v for k, v in decoded_obj.items() if k in vol_set}
+            static_source_frame = encode_json(static_obj, authority=auth, epistemic=EPI_OBSERVED)
+            if volatile_obj:
+                vol_frame = encode_json(volatile_obj, authority=auth, epistemic=EPI_OBSERVED)
+                volatile_trailer = (
+                    project_lens(vol_frame, "r2") if tainted else _strip_clean_handle_banner(project_r2_compact(vol_frame))
+                )
+
+    static_r2 = (
+        project_lens(static_source_frame, "r2")
+        if tainted
+        else _strip_clean_handle_banner(project_r2_compact(static_source_frame))
+    )
     dynamic_atlas = project_virtual_atlas(frame, max_chars=max_chars)
     split_frame = encode_json(
         {
@@ -1722,6 +1781,7 @@ def canonicalize_a2_split(frame: bytes, *, max_chars: int = 1800) -> Dict[str, A
             "source_cid": cid_hex,
             "handle": handle,
             "static_prefix": static_r2,
+            "volatile_trailer": volatile_trailer,
             "dynamic_atlas": dynamic_atlas,
         },
         authority=propagate_authority(AUTH_MODEL_SYNTH, [auth]),
@@ -1736,6 +1796,7 @@ def canonicalize_a2_split(frame: bytes, *, max_chars: int = 1800) -> Dict[str, A
         "authority": split_ver["authority"],
         "tainted": is_tainted(split_ver["authority"]),
         "static_prefix": static_r2,
+        "volatile_trailer": volatile_trailer,
         "dynamic_atlas": dynamic_atlas,
         "_meta": {
             "cowrie": {
@@ -1809,15 +1870,26 @@ def decode_s3_capsule(capsule_frame: bytes) -> Dict[str, Any]:
     }
 
 
+def _require_lease_lib() -> Any:
+    global _LEASE_LIB_PATH, _LEASE_LIB
+    if _LEASE_LIB is None:
+        _LEASE_LIB_PATH, _LEASE_LIB = _load_lease_lib()
+    if _LEASE_LIB is None:
+        raise RuntimeError(
+            f"{_lease_lib_filename()} not found; build workspace (`cargo build --workspace --release`) "
+            "or set COWRIE_LEASE_LIB"
+        )
+    return _LEASE_LIB
+
+
 def sign_lease_v1(
     seed_32: bytes,
     lease_spec: Dict[str, Any],
     *,
     high_risk_seed_32: Optional[bytes] = None,
 ) -> Dict[str, Any]:
-    """Sign a Carbon Autonomy Lease (`COWRIE_LEASE_V1`) via audited Rust `libcowrie_core`."""
-    if not _HAS_LEASE_V1:
-        raise RuntimeError("libcowrie_core lacks cowrie_lease_v1_sign_json; rebuild libcowrie_core")
+    """Sign a Carbon Autonomy Lease (`COWRIE_LEASE_V1`) via audited Rust `libcowrie_lease`."""
+    lease_lib = _require_lease_lib()
     if not isinstance(seed_32, (bytes, bytearray)) or len(seed_32) != 32:
         raise ValueError("seed_32 must be exactly 32 bytes")
     hr_ptr = None
@@ -1830,8 +1902,8 @@ def sign_lease_v1(
         spec["nonce"] = os.urandom(16).hex()
     spec_bytes = json.dumps(spec, separators=(",", ":")).encode("utf-8")
     buf = CowrieBuf()
-    _check(_LIB.cowrie_lease_v1_sign_json(bytes(seed_32), hr_ptr, spec_bytes, len(spec_bytes), ctypes.byref(buf)))
-    return json.loads(_take_buf(buf).decode("utf-8"))
+    _check(lease_lib.cowrie_lease_v1_sign_json(bytes(seed_32), hr_ptr, spec_bytes, len(spec_bytes), ctypes.byref(buf)))
+    return json.loads(_take_lease_buf(buf, lease_lib).decode("utf-8"))
 
 
 def verify_lease_v1(
@@ -1842,9 +1914,8 @@ def verify_lease_v1(
     now_unix: Optional[int] = None,
     high_risk_pubkey_32: Optional[bytes] = None,
 ) -> bool:
-    """Strictly verify a signed `COWRIE_LEASE_V1` dict via audited Rust `libcowrie_core`."""
-    if not _HAS_LEASE_V1:
-        raise RuntimeError("libcowrie_core lacks cowrie_lease_v1_verify_json; rebuild libcowrie_core")
+    """Strictly verify a signed `COWRIE_LEASE_V1` dict via audited Rust `libcowrie_lease`."""
+    lease_lib = _require_lease_lib()
     if not isinstance(pubkey_32, (bytes, bytearray)) or len(pubkey_32) != 32:
         return False
     hr_ptr = None
@@ -1859,7 +1930,7 @@ def verify_lease_v1(
         return False
     lease_bytes = json.dumps(lease, separators=(",", ":")).encode("utf-8")
     subj_bytes = str(expected_subject).encode("utf-8")
-    rc = _LIB.cowrie_lease_v1_verify_json(
+    rc = lease_lib.cowrie_lease_v1_verify_json(
         bytes(pubkey_32),
         hr_ptr,
         lease_bytes,
@@ -1876,15 +1947,14 @@ def check_lease_path(
     raw_path: str,
     denied_path_globs: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    """Resolve and classify a target write path against a host-pinned workspace root via Rust core."""
-    if not _HAS_LEASE_CHECK_PATH:
-        raise RuntimeError("libcowrie_core lacks cowrie_lease_check_path; rebuild libcowrie_core")
+    """Resolve and classify a target write path against a host-pinned workspace root via `libcowrie_lease`."""
+    lease_lib = _require_lease_lib()
     ws_b = str(workspace_root).encode("utf-8")
     rp_b = str(raw_path).encode("utf-8")
     dg_b = json.dumps([str(g) for g in denied_path_globs], separators=(",", ":")).encode("utf-8")
     buf = CowrieBuf()
-    _check(_LIB.cowrie_lease_check_path(ws_b, len(ws_b), rp_b, len(rp_b), dg_b, len(dg_b), ctypes.byref(buf)))
-    return json.loads(_take_buf(buf).decode("utf-8"))
+    _check(lease_lib.cowrie_lease_check_path(ws_b, len(ws_b), rp_b, len(rp_b), dg_b, len(dg_b), ctypes.byref(buf)))
+    return json.loads(_take_lease_buf(buf, lease_lib).decode("utf-8"))
 
 
 from . import profiles  # noqa: E402

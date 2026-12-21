@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Materialize the committed text seed corpus (`harness/cases/*.jsonl` + `fuzz/seeds/*.jsonl`)
-into the gitignored `fuzz/corpus/{frame,shard,statepage,ivf}/` directories for `cargo-fuzz`.
+into the gitignored `fuzz/corpus/{frame,shard,statepage}/` directories for `cargo-fuzz`.
 
 Enforces Step 6 corpus discipline:
   - Committed seed sources are 100% text (hex + ops), <= 10 MB total, <= 1,000 inputs.
@@ -31,7 +31,7 @@ from gen_phase1_cases import apply_ops_py  # noqa: E402
 
 def classify_target(rec: dict, payload: bytes) -> str | None:
     explicit = rec.get("target")
-    if explicit in ("frame", "shard", "statepage", "ivf"):
+    if explicit in ("frame", "shard", "statepage"):
         return explicit
     container = rec.get("container")
     if container == "cowr":
@@ -40,17 +40,13 @@ def classify_target(rec: dict, payload: bytes) -> str | None:
         return "shard"
     if container == "cwsp":
         return "statepage"
-    if container == "cwiv":
-        return "ivf"
-    if container in ("cwzm", "cwal"):
+    if container == "cwal":
         return None
     # Auto-sniff Phase 1 cases without explicit container
     if len(payload) >= 68 and (payload[:4] == b"CWRF" or payload[-4:] == b"CWRF") and payload[64:68] == b"CWSP":
         return "statepage"
     if payload[:4] == b"CWRF" or (len(payload) >= 76 and payload[:4] != b"COWR" and payload[-4:] == b"CWRF"):
         return "shard"
-    if payload[:4] == b"CWIV":
-        return "ivf"
     return "frame"
 
 
@@ -61,7 +57,7 @@ def main() -> int:
         f"Committed text seed corpus {total_text_bytes}B exceeds 10 MB limit ({MAX_TEXT_BYTES}B)"
     )
 
-    counts = {"frame": 0, "shard": 0, "statepage": 0, "ivf": 0}
+    counts = {"frame": 0, "shard": 0, "statepage": 0}
     seen: dict[str, set[str]] = {k: set() for k in counts}
     skipped_oversize = 0
     total_inputs = 0
@@ -99,7 +95,7 @@ def main() -> int:
     print(
         f"SEED CORPUS READY: text={total_text_bytes}B ({total_inputs} inputs <= {MAX_INPUTS}, <= 10MB) | "
         f"materialized: frame={counts['frame']} shard={counts['shard']} "
-        f"statepage={counts['statepage']} ivf={counts['ivf']} | "
+        f"statepage={counts['statepage']} | "
         f"skipped_gt_{MAX_LEN}={skipped_oversize}"
     )
     return 0

@@ -8,18 +8,20 @@
 //! Host-pinned filesystem canonicalization, content-addressed snapshots, durable
 //! budget state, revocation files, and rollback are gated for non-WASM hosts.
 
+pub mod ffi;
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 
-use crate::canonical::{encode_frame, parse_plain_json_to_value, value_to_plain_json, Value};
-use crate::ed25519::{
+use cowrie_core::canonical::{encode_frame, parse_plain_json_to_value, value_to_plain_json, Value};
+use cowrie_core::ed25519::{
     compute_session_taint_root, ed25519_sign, ed25519_verify_strict, MAX_CLOCK_SKEW_SECS,
 };
-use crate::sha256::{content_address, ct_eq_32, hmac_sha256, sha256, to_hex};
-use crate::trust::{AUTH_SYS_POLICY, EPI_OBSERVED};
-use crate::CowrieError;
+use cowrie_core::sha256::{content_address, ct_eq_32, hmac_sha256, sha256, to_hex};
+use cowrie_core::trust::{AUTH_SYS_POLICY, EPI_OBSERVED};
+use cowrie_core::CowrieError;
 
 // =========================================================================
 // DOMAIN SEPARATION CONSTANTS & HARD CAPS
@@ -863,11 +865,11 @@ impl LeaseTokenV1 {
                     CowrieError::InvalidContract,
                 ));
             }
-            if self.tier == LeaseTier::T2 && matches!(glob.as_str(), "*" | "**") {
+            if self.tier == LeaseTier::T2 && !glob.chars().any(|c| c != '*' && c != '?') {
                 return Err(LeaseDenial::new(
                     "ERR_LEASE_INVALID",
                     "t2_wildcard_tool_forbidden",
-                    "high_risk T2 lease cannot use bare '*' tool wildcard",
+                    "high_risk T2 lease cannot use all-wildcard tool glob",
                     CowrieError::InvalidContract,
                 ));
             }
@@ -2414,8 +2416,8 @@ pub mod host {
     use std::path::{Component, Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::ed25519::NonceLedger;
-    use crate::trust::is_secret_path;
+    use cowrie_core::ed25519::NonceLedger;
+    use cowrie_core::trust::is_secret_path;
 
     static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -2439,7 +2441,54 @@ pub mod host {
         }
     }
 
-    fn write_atomic_0600(path: &Path, data: &[u8]) -> Result<(), CowrieError> {
+    #[cfg(unix)]
+    mod lease_flock {
+        extern "C" {
+            pub fn flock(fd: i32, operation: i32) -> i32;
+        }
+        pub const LOCK_EX: i32 = 2;
+    }
+
+    fn open_unique_atomic_tmp(parent: &Path, fname: &str, mode_0777: u32) -> Result<(PathBuf, File), CowrieError> {
+        for _ in 0..64 {
+            let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let tmp = parent.join(format!(".{}.{}.{}.{:08x}.tmp", fname, std::process::id(), seq, ts));
+            let mut oo = OpenOptions::new();
+            oo.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                oo.mode(mode_0777 & 0o777);
+            }
+            #[cfg(not(unix))]
+            let _ = mode_0777;
+            match oo.open(&tmp) {
+                Ok(f) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if f.set_permissions(fs::Permissions::from_mode(mode_0777 & 0o777))
+                            .is_err()
+                        {
+                            drop(f);
+                            let _ = fs::remove_file(&tmp);
+                            return Err(CowrieError::IoError);
+                        }
+                    }
+                    return Ok((tmp, f));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(CowrieError::IoError),
+            }
+        }
+        Err(CowrieError::IoError)
+    }
+
+    pub fn write_atomic_0600(path: &Path, data: &[u8]) -> Result<(), CowrieError> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -2449,22 +2498,14 @@ pub mod host {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("cowrie_lease");
-        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{}.{}.{}.tmp", fname, std::process::id(), seq));
+        let (tmp, mut f) = open_unique_atomic_tmp(parent, fname, 0o600)?;
 
         let res = (|| -> Result<(), CowrieError> {
-            let mut oo = OpenOptions::new();
-            oo.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                oo.mode(0o600);
-            }
-            let mut f = oo.open(&tmp).map_err(|_| CowrieError::IoError)?;
             f.write_all(data).map_err(|_| CowrieError::IoError)?;
             f.sync_all().map_err(|_| CowrieError::IoError)?;
             Ok(())
         })();
+        drop(f);
         if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -2489,24 +2530,15 @@ pub mod host {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("restore");
-        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{}.{}.{}.tmp", fname, std::process::id(), seq));
+        let desired_mode = mode_opt.unwrap_or(0o644) & 0o777;
+        let (tmp, mut f) = open_unique_atomic_tmp(parent, fname, desired_mode)?;
 
         let res = (|| -> Result<(), CowrieError> {
-            let mut oo = OpenOptions::new();
-            oo.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                oo.mode(mode_opt.unwrap_or(0o644) & 0o777);
-            }
-            #[cfg(not(unix))]
-            let _ = mode_opt;
-            let mut f = oo.open(&tmp).map_err(|_| CowrieError::IoError)?;
             f.write_all(data).map_err(|_| CowrieError::IoError)?;
             f.sync_all().map_err(|_| CowrieError::IoError)?;
             Ok(())
         })();
+        drop(f);
         if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -2997,7 +3029,7 @@ pub mod host {
 
     #[derive(Clone, Debug, Default)]
     pub struct RevocationList {
-        entries: HashMap<String, (u64, String)>,
+        entries: HashMap<String, (u64, String, Option<String>)>,
     }
 
     impl RevocationList {
@@ -3025,8 +3057,8 @@ pub mod host {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if (meta.mode() & 0o002) != 0 {
-                    // Fail closed if revocation file is world-writable
+                if (meta.mode() & 0o077) != 0 {
+                    // Fail closed if revocation file is group/world accessible (must be 0600).
                     return Err(CowrieError::InvalidContract);
                 }
             }
@@ -3050,7 +3082,12 @@ pub mod host {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    entries.insert(lid, (ts, reason));
+                    let sig = item
+                        .get("signature")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    entries.insert(lid, (ts, reason, sig));
                 }
             } else {
                 return Err(CowrieError::InvalidContract);
@@ -3068,28 +3105,65 @@ pub mod host {
             if !is_safe_lease_id(lease_id) {
                 return Err(CowrieError::InvalidContract);
             }
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(parent).map_err(|_| CowrieError::IoError)?;
+            #[cfg(unix)]
+            let _lock_guard = {
+                use std::os::unix::fs::OpenOptionsExt;
+                use std::os::unix::io::AsRawFd;
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("revocations.json");
+                let lock_path = parent.join(format!(".{}.lock", fname));
+                let lf = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .mode(0o600)
+                    .custom_flags(o_nofollow_flag())
+                    .open(&lock_path)
+                    .map_err(|_| CowrieError::IoError)?;
+                loop {
+                    if unsafe { lease_flock::flock(lf.as_raw_fd(), lease_flock::LOCK_EX) } == 0 {
+                        break;
+                    }
+                    if std::io::Error::last_os_error().kind()
+                        != std::io::ErrorKind::Interrupted
+                    {
+                        return Err(CowrieError::IoError);
+                    }
+                }
+                lf
+            };
+
             let mut list = Self::load_file(path)?;
+            let new_sig = if let Some(seed) = signer_seed {
+                let mut msg = Vec::new();
+                msg.extend_from_slice(LEASE_V1_REVOKE_DOMAIN);
+                push_lp_str(&mut msg, lease_id)?;
+                msg.extend_from_slice(&revoked_at.to_le_bytes());
+                let sig = ed25519_sign(seed, &msg);
+                Some(to_hex(&sig))
+            } else {
+                None
+            };
             list.entries
-                .insert(lease_id.to_string(), (revoked_at, reason.to_string()));
+                .insert(lease_id.to_string(), (revoked_at, reason.to_string(), new_sig));
             let mut keys: Vec<&String> = list.entries.keys().collect();
             keys.sort();
             let mut arr = Vec::with_capacity(keys.len());
             for k in keys {
-                let (ts, rsn) = &list.entries[k];
+                let (ts, rsn, sig_opt) = &list.entries[k];
                 let mut item = vec![
                     ("lease_id".to_string(), Value::Str(k.clone())),
                     ("reason".to_string(), Value::Str(rsn.clone())),
                     ("revoked_at".to_string(), Value::Uint(*ts)),
                 ];
-                if k == lease_id {
-                    if let Some(seed) = signer_seed {
-                        let mut msg = Vec::new();
-                        msg.extend_from_slice(LEASE_V1_REVOKE_DOMAIN);
-                        push_lp_str(&mut msg, lease_id)?;
-                        msg.extend_from_slice(&revoked_at.to_le_bytes());
-                        let sig = ed25519_sign(seed, &msg);
-                        item.push(("signature".to_string(), Value::Str(to_hex(&sig))));
-                    }
+                if let Some(sig_hex) = sig_opt {
+                    item.push(("signature".to_string(), Value::Str(sig_hex.clone())));
                 }
                 item.sort_by(|a, b| a.0.cmp(&b.0));
                 arr.push(Value::Map(item));
@@ -3277,6 +3351,35 @@ pub mod host {
             .rev()
             .collect();
 
+        let blob_cap = if max_snapshot_bytes == 0 {
+            DEFAULT_MAX_SNAPSHOT_BYTES
+        } else {
+            max_snapshot_bytes.min(64 * 1024 * 1024)
+        };
+        let resolve_rollback_target = |rel: &str| -> Result<ResolvedWorkspacePath, LeaseDenial> {
+            let resolved = resolve_workspace_path(&pinned_root, rel)?;
+            if resolved.traversed_symlink {
+                return Err(LeaseDenial::new(
+                    "ERR_LEASE_PATH_ESCAPE",
+                    "rollback_symlink_escape",
+                    format!("refusing to roll back through symlink '{}'", rel),
+                    CowrieError::InvalidContract,
+                ));
+            }
+            let direct = pinned_root.join(&resolved.requested_rel);
+            if let Ok(meta) = fs::symlink_metadata(&direct) {
+                if meta.file_type().is_symlink() {
+                    return Err(LeaseDenial::new(
+                        "ERR_LEASE_PATH_ESCAPE",
+                        "rollback_target_is_symlink",
+                        format!("refusing to roll back symlink target '{}'", rel),
+                        CowrieError::InvalidContract,
+                    ));
+                }
+            }
+            Ok(resolved)
+        };
+
         let mut verified_blobs: HashMap<[u8; 34], Vec<u8>> = HashMap::new();
         for &idx in &indices_to_revert {
             let act = &state.actions[idx];
@@ -3300,8 +3403,8 @@ pub mod host {
                         CowrieError::InvalidContract,
                     ));
                 }
-                // Re-verify path stays strictly inside pinned_root
-                let _ = resolve_workspace_path(&pinned_root, &snap.path)?;
+                // Re-verify path stays strictly inside pinned_root AND traverses zero symlinks
+                let _ = resolve_rollback_target(&snap.path)?;
                 if snap.existed_before {
                     let cid = snap.pre_image_cid.ok_or_else(|| {
                         LeaseDenial::new(
@@ -3313,7 +3416,7 @@ pub mod host {
                     })?;
                     if !verified_blobs.contains_key(&cid) {
                         let blob = store
-                            .get_blob_verified(&cid, max_snapshot_bytes.max(64 * 1024 * 1024))
+                            .get_blob_verified(&cid, blob_cap)
                             .map_err(|e| {
                                 LeaseDenial::new(
                                     "ERR_LEASE_CORRUPT_SNAPSHOT",
@@ -3328,13 +3431,14 @@ pub mod host {
             }
         }
 
-        // Apply rollback in reverse chronological order
+        // Apply rollback in reverse chronological order, persisting durable state after each action
+        // so any mid-rollback failure never leaves `state.json` out of sync with disk.
         let mut ops = Vec::new();
         for &idx in &indices_to_revert {
             let seq = state.actions[idx].seq;
             let snaps = state.actions[idx].snapshots.clone();
             for snap in snaps.iter().rev() {
-                let resolved = resolve_workspace_path(&pinned_root, &snap.path)?;
+                let resolved = resolve_rollback_target(&snap.path)?;
                 if snap.existed_before {
                     let cid = snap.pre_image_cid.unwrap();
                     let data = &verified_blobs[&cid];
@@ -3363,16 +3467,25 @@ pub mod host {
                                     CowrieError::InvalidContract,
                                 ));
                             }
-                            if meta.file_type().is_file() {
-                                fs::remove_file(&resolved.abs_path).map_err(|_| {
-                                    LeaseDenial::new(
-                                        "ERR_LEASE_ROLLBACK_IO",
-                                        "delete_created_file_failed",
-                                        format!("failed removing created file '{}'", snap.path),
-                                        CowrieError::IoError,
-                                    )
-                                })?;
+                            if !meta.file_type().is_file() {
+                                return Err(LeaseDenial::new(
+                                    "ERR_LEASE_NON_REVERSIBLE",
+                                    "rollback_target_not_file",
+                                    format!(
+                                        "refusing to delete non-regular file '{}' during rollback",
+                                        snap.path
+                                    ),
+                                    CowrieError::InvalidContract,
+                                ));
                             }
+                            fs::remove_file(&resolved.abs_path).map_err(|_| {
+                                LeaseDenial::new(
+                                    "ERR_LEASE_ROLLBACK_IO",
+                                    "delete_created_file_failed",
+                                    format!("failed removing created file '{}'", snap.path),
+                                    CowrieError::IoError,
+                                )
+                            })?;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(_) => {
@@ -3393,16 +3506,15 @@ pub mod host {
                 }
             }
             state.actions[idx].rolled_back = true;
+            store.save_state(&state).map_err(|e| {
+                LeaseDenial::new(
+                    "ERR_LEASE_IO",
+                    "save_state_failed",
+                    format!("failed saving state after rollback seq={}: {}", seq, e),
+                    e,
+                )
+            })?;
         }
-
-        store.save_state(&state).map_err(|e| {
-            LeaseDenial::new(
-                "ERR_LEASE_IO",
-                "save_state_failed",
-                format!("failed saving state after rollback: {}", e),
-                e,
-            )
-        })?;
 
         Ok(RollbackReport {
             lease_id: state.lease_id,
@@ -3442,14 +3554,14 @@ pub mod host {
         pub store: LeaseStateStore,
         pub revocations_path: PathBuf,
         pub lease_file_path: Option<PathBuf>,
-        last_lease_file_sig: Option<(u64, u64)>, // (len, mtime_nanos)
+        last_lease_file_sig: Option<(u64, u64, u64)>, // (len, mtime_nanos, ino)
         pub active_lease: Option<LeaseTokenV1>,
         pub pinned_workspace_root: Option<PathBuf>,
         pub durable_state: Option<LeaseDurableState>,
         pub startup_denial: Option<LeaseDenial>,
     }
 
-    fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    fn file_stamp(path: &Path) -> Option<(u64, u64, u64)> {
         let meta = fs::metadata(path).ok()?;
         let mtime = meta
             .modified()
@@ -3457,7 +3569,14 @@ pub mod host {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        Some((meta.len(), mtime))
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        #[cfg(not(unix))]
+        let ino = 0u64;
+        Some((meta.len(), mtime, ino))
     }
 
     impl LeaseEnforcer {
@@ -3679,7 +3798,6 @@ pub mod host {
             if stamp.is_none() || stamp == self.last_lease_file_sig {
                 return None;
             }
-            self.last_lease_file_sig = stamp;
             let raw = match fs::read_to_string(&path) {
                 Ok(s) => s,
                 Err(_) => {
@@ -3689,8 +3807,9 @@ pub mod host {
                         format!("cannot read renewed lease file '{}'", path.display()),
                         CowrieError::IoError,
                     );
-                    self.active_lease = None;
-                    self.startup_denial = Some(d.clone());
+                    if self.active_lease.is_none() {
+                        self.startup_denial = Some(d.clone());
+                    }
                     return Some(Err(d));
                 }
             };
@@ -3703,11 +3822,15 @@ pub mod host {
                         format!("invalid renewed lease JSON: {}", e),
                         e,
                     );
-                    self.active_lease = None;
-                    self.startup_denial = Some(d.clone());
+                    // Preserve a live active lease across transient non-atomic partial/truncated writes
+                    // and do NOT cache `last_lease_file_sig` so the next call retries once complete.
+                    if self.active_lease.is_none() {
+                        self.startup_denial = Some(d.clone());
+                    }
                     return Some(Err(d));
                 }
             };
+            self.last_lease_file_sig = stamp;
             let lid = lease.lease_id.clone();
             match self.activate_lease(lease, nonce_ledger, session_tainted_cids, now_unix_secs, true) {
                 Ok(()) => Some(Ok(lid)),
@@ -3961,33 +4084,18 @@ pub mod host {
                 ));
             }
 
-            // 5. T2 rules: MUST be high_risk lease AND no new taint since lease issuance!
-            if effective_tier == LeaseTier::T2 {
-                if !lease.is_high_risk() {
-                    return Err(LeaseDenial::new(
-                        "ERR_LEASE_HIGH_RISK_REQUIRED",
-                        "t2_without_high_risk",
-                        "T2 action refused without explicit high_risk lease",
-                        CowrieError::TaintedExecutionBlocked,
-                    ));
-                }
-                let st = self.durable_state.as_ref().unwrap();
-                let current_root = if session_tainted_cids.is_empty() {
-                    lease.taint_root_at_issue
-                } else {
-                    compute_session_taint_root(session_tainted_cids)
-                };
-                if st.tainted_reads_since_issue > 0 || current_root != lease.taint_root_at_issue {
-                    return Err(LeaseDenial::new(
-                        "ERR_LEASE_TAINT_MISMATCH",
-                        "t2_requires_fresh_approval_after_taint",
-                        "new tainted reads arrived since lease issuance; T2 always requires fresh approval",
-                        CowrieError::TaintedExecutionBlocked,
-                    ));
-                }
+            // 5a. T2 high_risk flag requirement
+            if effective_tier == LeaseTier::T2 && !lease.is_high_risk() {
+                return Err(LeaseDenial::new(
+                    "ERR_LEASE_HIGH_RISK_REQUIRED",
+                    "t2_without_high_risk",
+                    "T2 action refused without explicit high_risk lease",
+                    CowrieError::TaintedExecutionBlocked,
+                ));
             }
 
-            // 6. Action & tool glob scope check
+            // 6. Action & tool glob scope check (runs BEFORE T2 taint mismatch so out-of-scope calls
+            // return ERR_LEASE_SCOPE_DENIED rather than ERR_LEASE_TAINT_MISMATCH)
             let action_allowed = lease.allowed_actions.iter().any(|a| a == action);
             if !action_allowed {
                 return Err(LeaseDenial::new(
@@ -4010,7 +4118,8 @@ pub mod host {
                 ));
             }
 
-            // 7. Atomic budget check BEFORE mutating state or forwarding
+            // 7. Atomic budget check BEFORE T2 taint mismatch so exhausted budgets return
+            // ERR_LEASE_BUDGET_EXHAUSTED (and cannot be bypassed via fresh_v2_ok)
             let seq = {
                 let st = self.durable_state.as_ref().unwrap();
                 if st.actions_used.saturating_add(1) > lease.max_actions {
@@ -4062,6 +4171,24 @@ pub mod host {
                 }
                 st.next_seq
             };
+
+            // 5b. T2 taint check: no new taint since lease issuance (requires fresh approval)
+            if effective_tier == LeaseTier::T2 {
+                let st = self.durable_state.as_ref().unwrap();
+                let current_root = if session_tainted_cids.is_empty() {
+                    lease.taint_root_at_issue
+                } else {
+                    compute_session_taint_root(session_tainted_cids)
+                };
+                if st.tainted_reads_since_issue > 0 || current_root != lease.taint_root_at_issue {
+                    return Err(LeaseDenial::new(
+                        "ERR_LEASE_TAINT_MISMATCH",
+                        "t2_requires_fresh_approval_after_taint",
+                        "new tainted reads arrived since lease issuance; T2 always requires fresh approval",
+                        CowrieError::TaintedExecutionBlocked,
+                    ));
+                }
+            }
 
             // 8. Capture content-addressed pre-image snapshots for reversible T1 writes
             let mut snapshots = Vec::new();
@@ -4266,7 +4393,7 @@ pub mod host {
 mod tests {
     use super::*;
     use super::host::*;
-    use crate::ed25519::{ed25519_public_key, NonceLedger};
+    use cowrie_core::ed25519::{ed25519_public_key, NonceLedger};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -4913,6 +5040,148 @@ mod tests {
             assert!(is_t2_executable_or_config_surface(surf).is_some(), "expected T2 surface: {}", surf);
         }
         assert!(is_t2_executable_or_config_surface("src/app.py").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_refuses_intra_workspace_symlink_and_preserves_mode_and_revocation_sigs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let pid = std::process::id();
+        let ws_raw = std::env::temp_dir().join(format!("cowrie_rt_rb_ws_{}", pid));
+        let st_raw = std::env::temp_dir().join(format!("cowrie_rt_rb_st_{}", pid));
+        let _ = fs::remove_dir_all(&ws_raw);
+        let _ = fs::remove_dir_all(&st_raw);
+        fs::create_dir_all(&ws_raw).unwrap();
+        fs::create_dir_all(&st_raw).unwrap();
+        let ws = fs::canonicalize(&ws_raw).unwrap();
+        let ws_s = ws.to_str().unwrap().to_string();
+
+        // 1. T2 all-wildcard tool globs ("***", "?*", "*?") must be rejected
+        let seed = [0x44u8; 32];
+        let hr_seed = [0x45u8; 32];
+        let now = 1_800_000_000u64;
+        for bad_glob in ["*", "**", "***", "?*", "*?", "?"] {
+            let err = LeaseTokenV1::sign(
+                &seed,
+                Some(&hr_seed),
+                "l-wild".into(),
+                "sess-w".into(),
+                ws_s.clone(),
+                LeaseTier::T2,
+                vec!["shell_exec".into()],
+                vec![bad_glob.into()],
+                vec![],
+                compute_session_taint_root(&[]),
+                1,
+                0,
+                0,
+                0,
+                now,
+                now + 60,
+                0,
+                [0x21u8; 16],
+                LEASE_FLAG_HIGH_RISK | LEASE_FLAG_SINGLE_USE,
+            )
+            .unwrap_err();
+            assert_eq!(err.reason, "t2_wildcard_tool_forbidden", "glob={}", bad_glob);
+        }
+
+        // 2. RevocationList::revoke_in_file preserves earlier signatures
+        let store = host::LeaseStateStore::open(&st_raw, Some(&ws)).unwrap();
+        let rev_path = store.default_revocations_path();
+        host::RevocationList::revoke_in_file(&rev_path, "lid-a", "r1", now, Some(&seed)).unwrap();
+        host::RevocationList::revoke_in_file(&rev_path, "lid-b", "r2", now + 1, None).unwrap();
+        let raw_rev = fs::read_to_string(&rev_path).unwrap();
+        let val_rev = parse_plain_json_to_value(&raw_rev).unwrap();
+        let arr = match val_rev.get("revoked") {
+            Some(Value::Array(a)) => a,
+            _ => panic!("missing revoked array"),
+        };
+        let entry_a = arr
+            .iter()
+            .find(|v| v.get("lease_id").and_then(|x| x.as_str()) == Some("lid-a"))
+            .unwrap();
+        assert!(
+            entry_a
+                .get("signature")
+                .and_then(|x| x.as_str())
+                .map(|s| s.len() == 128)
+                .unwrap_or(false),
+            "lid-a signature was dropped on subsequent revoke!"
+        );
+
+        // 3. Rollback refuses intra-workspace symlink overwrite AND restores mode 0o777 despite umask
+        let victim = ws.join("victim.txt");
+        fs::write(&victim, b"SAFE_VICTIM").unwrap();
+        let script = ws.join("run.txt");
+        fs::write(&script, b"ORIG_SCRIPT").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o775)).unwrap();
+
+        let pk = ed25519_public_key(&seed);
+        let lease = LeaseTokenV1::sign(
+            &seed,
+            None,
+            "l-rb-sec".into(),
+            "sess-rb".into(),
+            ws_s.clone(),
+            LeaseTier::T1,
+            vec!["fs_write".into()],
+            vec!["write_file".into()],
+            vec![],
+            compute_session_taint_root(&[]),
+            10,
+            65536,
+            0,
+            0,
+            now,
+            now + 600,
+            60,
+            [0x22u8; 16],
+            LEASE_FLAG_LONG_LEASE,
+        )
+        .unwrap();
+        let mut nl = NonceLedger::new_in_memory();
+        let mut enf = host::LeaseEnforcer::new(
+            Some(pk),
+            None,
+            "sess-rb".into(),
+            Some(ws.clone()),
+            LeasePolicy::default(),
+            DEFAULT_MAX_SNAPSHOT_BYTES,
+            store.clone(),
+            rev_path.clone(),
+            None,
+        );
+        enf.activate_lease(lease, &mut nl, &[], now + 1, false).unwrap();
+
+        let args1 = parse_plain_json_to_value(r#"{"path":"run.txt","content":"MODIFIED"}"#).unwrap();
+        let permit1 = enf
+            .authorize_call("write_file", "fs_write", LeaseTier::T1, false, &args1, [1u8; 32], &[], now + 2)
+            .unwrap();
+        fs::write(&script, b"MODIFIED").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
+        enf.complete_call(&permit1, now + 3);
+
+        // Replace run.txt with an intra-workspace symlink pointing to victim.txt
+        fs::remove_file(&script).unwrap();
+        symlink(&victim, &script).unwrap();
+
+        let rb_err = host::rollback_lease_to_seq(&store, "l-rb-sec", 0, DEFAULT_MAX_SNAPSHOT_BYTES)
+            .unwrap_err();
+        assert_eq!(rb_err.code, "ERR_LEASE_PATH_ESCAPE");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "SAFE_VICTIM");
+
+        // Replace symlink back with regular file and verify rollback restores exact 0o775 mode
+        fs::remove_file(&script).unwrap();
+        fs::write(&script, b"MODIFIED").unwrap();
+        let rb_ok = host::rollback_lease_to_seq(&store, "l-rb-sec", 0, DEFAULT_MAX_SNAPSHOT_BYTES).unwrap();
+        assert_eq!(rb_ok.actions_reverted, 1);
+        assert_eq!(fs::read_to_string(&script).unwrap(), "ORIG_SCRIPT");
+        let restored_mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(restored_mode, 0o775);
+
+        let _ = fs::remove_dir_all(&ws_raw);
+        let _ = fs::remove_dir_all(&st_raw);
     }
 }
 

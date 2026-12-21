@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import importlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -51,6 +52,22 @@ class _FakeTensor:
     def numel(self) -> int:
         return int(self._arr.size)
 
+    def element_size(self) -> int:
+        return int(self._arr.dtype.itemsize)
+
+    def index_select(self, dim: int, index) -> "_FakeTensor":
+        idx = index._arr if isinstance(index, _FakeTensor) else np.asarray(index)
+        return _FakeTensor(np.take(self._arr, idx, axis=dim), device=self.device)
+
+    def copy_(self, src, non_blocking: bool = False) -> "_FakeTensor":
+        src_arr = src._arr if isinstance(src, _FakeTensor) else np.asarray(src)
+        self._arr[...] = src_arr
+        return self
+
+    def zero_(self) -> "_FakeTensor":
+        self._arr.fill(0)
+        return self
+
     def to(self, device: str = "cpu", non_blocking: bool = False) -> "_FakeTensor":
         return _FakeTensor(self._arr, device=device)
 
@@ -66,7 +83,7 @@ class _FakeTensor:
         return _FakeTensor(self._arr.reshape(shape), device=self.device)
 
     def view(self, dtype) -> "_FakeTensor":
-        return _FakeTensor(np.ascontiguousarray(self._arr).view(dtype), device=self.device)
+        return _FakeTensor(self._arr.view(dtype), device=self.device)
 
     def numpy(self) -> np.ndarray:
         return self._arr
@@ -122,7 +139,11 @@ def _install_mock_torch_and_vllm():
     torch_mod.int8 = np.dtype(np.int8)
     torch_mod.uint8 = np.dtype(np.uint8)
     torch_mod.long = np.dtype(np.int64)
-    torch_mod.tensor = lambda data, dtype=None: _FakeTensor(np.array(data, dtype=dtype))
+    torch_mod.tensor = lambda data, dtype=None, device=None: _FakeTensor(np.array(data, dtype=dtype), device=device or "cpu")
+    torch_mod.empty = lambda *shape, dtype=np.uint8, pin_memory=False, device=None: _FakeTensor(
+        np.empty(shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape, dtype=dtype),
+        device=device or "cpu",
+    )
     torch_mod.arange = lambda start, stop, dtype=None: _FakeTensor(np.arange(start, stop, dtype=dtype))
     torch_mod.frombuffer = lambda buf, dtype=np.uint8: _FakeTensor(np.frombuffer(buf, dtype=dtype))
     torch_mod.stack = lambda seq, dim=0: _FakeTensor(np.stack([t._arr for t in seq], axis=dim))
@@ -657,7 +678,192 @@ def main() -> int:
             assert len(meta_ovl.requests) == 0 and sched_ovl.get_stats()["saves_skipped_overlayfs"] == 1
             sched_ovl.shutdown()
         print("PASS 7: Profile E/C presets (<32K cloud gate, overlayfs gate, Mamba fail-closed) verified")
-        print("VLLM KV CONNECTOR UNIT SUITE: 7/7 PASSED")
+
+        # 8. Native V4 multi-group roundtrip, orig_dtype verification, & MambaSpec fail-closed (incl. align)
+        with tempfile.TemporaryDirectory(prefix="cowrie_vllm_v4_") as td:
+            rng = np.random.default_rng(20261220)
+            num_blocks, block_size = 6, 16
+            prompt_tokens = list(range(200, 200 + 35))  # aligned = 32 tokens = 2 blocks
+            store_blocks = [1, 4]
+            restore_blocks = [0, 3]
+
+            class FullAttentionSpec:
+                def __init__(self, bs: int):
+                    self.block_size = bs
+
+            class MambaSpec:
+                def __init__(self, bs: int):
+                    self.block_size = bs
+
+            kv_cfg_v4 = types.SimpleNamespace(
+                num_blocks=num_blocks,
+                kv_cache_groups=[
+                    types.SimpleNamespace(
+                        kv_cache_spec=FullAttentionSpec(block_size),
+                        layer_names=["attn_0", "attn_1"],
+                    )
+                ],
+            )
+            cfg_v4 = _make_vllm_config(Path(td), block_size=block_size)
+            cfg_v4.kv_transfer_config.kv_connector_extra_config["cowrie_backend_native_v4"] = True
+
+            # 8a. Store & restore V4 roundtrip with bit-exact parity
+            sched_v4 = resolved(cfg_v4, KVConnectorRole.SCHEDULER, kv_cache_config=kv_cfg_v4)
+            work_v4 = resolved(cfg_v4, KVConnectorRole.WORKER, kv_cache_config=kv_cfg_v4)
+            req_v4 = _FakeReq("v4-store", prompt_tokens)
+            assert sched_v4.get_num_new_matched_tokens(req_v4, 0) == (0, False)
+            sched_v4.update_state_after_alloc(req_v4, None, 0)
+            meta_v4_s = sched_v4.build_connector_meta(
+                _FakeSchedOut(
+                    scheduled_new_reqs=[_FakeNewReq("v4-store", prompt_tokens, (store_blocks,))],
+                    num_scheduled_tokens={"v4-store": len(prompt_tokens)},
+                )
+            )
+            src_v4 = {
+                "attn_0": _FakeTensor(rng.standard_normal((num_blocks, 2, block_size, 2, 8)).astype(np.float16)),
+                "attn_1": _FakeTensor(rng.standard_normal((num_blocks, 2, block_size, 2, 8)).astype(np.float16)),
+            }
+            work_v4.register_kv_caches(src_v4)
+            work_v4.bind_connector_metadata(meta_v4_s)
+            work_v4.save_kv_layer("attn_0", src_v4["attn_0"], object())
+            work_v4.wait_for_save()
+            work_v4.shutdown()
+            sched_v4.shutdown()
+
+            sched_v4_r = resolved(cfg_v4, KVConnectorRole.SCHEDULER, kv_cache_config=kv_cfg_v4)
+            work_v4_r = resolved(cfg_v4, KVConnectorRole.WORKER, kv_cache_config=kv_cfg_v4)
+            req_v4_r = _FakeReq("v4-restore", prompt_tokens + [999])
+            assert sched_v4_r.get_num_new_matched_tokens(req_v4_r, 0) == (32, False)
+            sched_v4_r.update_state_after_alloc(req_v4_r, None, 32)
+            meta_v4_r = sched_v4_r.build_connector_meta(
+                _FakeSchedOut(
+                    scheduled_new_reqs=[_FakeNewReq("v4-restore", req_v4_r.prompt_token_ids, (restore_blocks,))],
+                    num_scheduled_tokens={"v4-restore": len(req_v4_r.prompt_token_ids)},
+                )
+            )
+            dst_v4 = {
+                "attn_0": _FakeTensor(np.zeros((num_blocks, 2, block_size, 2, 8), dtype=np.float16)),
+                "attn_1": _FakeTensor(np.zeros((num_blocks, 2, block_size, 2, 8), dtype=np.float16)),
+            }
+            work_v4_r.register_kv_caches(dst_v4)
+            work_v4_r.bind_connector_metadata(meta_v4_r)
+            work_v4_r.start_load_kv(_FakeForwardCtx())
+            for ln in ("attn_0", "attn_1"):
+                for sb, db in zip(store_blocks, restore_blocks):
+                    assert np.array_equal(src_v4[ln].numpy()[sb], dst_v4[ln].numpy()[db])
+
+            # 8b. V4 orig_dtype mismatch on canonical byte view MUST fail closed!
+            work_v4_r._v4_layer_meta["attn_0"]["orig_dtype"] = "bfloat16"
+            dtype_failed = False
+            try:
+                work_v4_r.start_load_kv(_FakeForwardCtx())
+            except RuntimeError as exc:
+                dtype_failed = "underlying KV dtype mismatch" in str(exc)
+            assert dtype_failed, "V4 underlying orig_dtype mismatch MUST fail closed!"
+            work_v4_r.shutdown()
+            sched_v4_r.shutdown()
+
+            # 8c. MambaSpec under V4 MUST fail closed for fail_closed, align, AND terminal!
+            kv_cfg_mamba = types.SimpleNamespace(
+                num_blocks=num_blocks,
+                kv_cache_groups=[
+                    types.SimpleNamespace(kv_cache_spec=MambaSpec(block_size), layer_names=["mamba_0"])
+                ],
+            )
+            for bad_mode in ("fail_closed", "align", "terminal"):
+                cfg_mb = _make_vllm_config(Path(td), block_size=block_size)
+                cfg_mb.kv_transfer_config.kv_connector_extra_config["cowrie_backend_native_v4"] = True
+                cfg_mb.kv_transfer_config.kv_connector_extra_config["cowrie_v4_mamba_mode"] = bad_mode
+                work_mb = resolved(cfg_mb, KVConnectorRole.WORKER, kv_cache_config=kv_cfg_mamba)
+                rejected = False
+                try:
+                    work_mb.register_kv_caches({"mamba_0": _FakeTensor(np.zeros((num_blocks, 32), dtype=np.float16))})
+                except ValueError as exc:
+                    rejected = "MambaSpec" in str(exc)
+                assert rejected, f"V4 MambaSpec mode={bad_mode!r} MUST fail closed!"
+                work_mb.shutdown()
+        print("PASS 8: Native V4 roundtrip, orig_dtype check & MambaSpec align/terminal fail-closed verified")
+
+        # 9. Profile C RAM/FS-aware defaults (>=2 GiB inflight, >=16 GiB cache), keep_name no-self-evict,
+        #    selective _requests_need_load preservation, and PROFILE_E 64 KB b2b threshold parity
+        assert cowrie.PROFILE_E.b2b_virtualize_bytes == 65_536
+        with tempfile.TemporaryDirectory(prefix="cowrie_vllm_caps_") as td:
+            cfg_def = types.SimpleNamespace(
+                cache_config=types.SimpleNamespace(block_size=16, cache_dtype="auto"),
+                model_config=types.SimpleNamespace(model="casperhansen/llama-3.3-70b-instruct-awq", dtype="auto"),
+                parallel_config=types.SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+                kv_transfer_config=types.SimpleNamespace(
+                    kv_connector="CowrieKVConnectorV1",
+                    kv_role="kv_both",
+                    kv_connector_extra_config={
+                        "cowrie_state_dir": str(td),
+                        "cowrie_profile": "cloud",
+                        "_test_storage_fstype": "tmpfs",
+                    },
+                ),
+            )
+            c_cloud = resolved(cfg_def, KVConnectorRole.WORKER)
+            assert c_cloud._max_inflight_bytes >= 2 * 1024 * 1024 * 1024
+            assert c_cloud._max_cache_bytes >= 16 * 1024 * 1024 * 1024
+            # Verify keep_name prevents self-eviction of a newly persisted shard
+            c_cloud._max_cache_bytes = 10
+            dummy_sp = c_cloud._shard_path(32, "a" * 64)
+            dummy_sp.write_bytes(b"x" * 100)
+            c_cloud._evict_lru_if_needed(keep_name=dummy_sp.name)
+            assert dummy_sp.exists(), "_evict_lru_if_needed(keep_name=...) MUST NOT unlink the just-saved shard!"
+            # Verify build_connector_meta does NOT drop unscheduled _requests_need_load entries
+            r_unsched = _FakeReq("unsched-req", list(range(1, 50)))
+            c_cloud._requests_need_load["unsched-req"] = (r_unsched, 32)
+            c_cloud.build_connector_meta(_FakeSchedOut(scheduled_new_reqs=[], num_scheduled_tokens={}))
+            assert "unsched-req" in c_cloud._requests_need_load, "Unscheduled load request must not be dropped!"
+            c_cloud.shutdown()
+        print("PASS 9: Profile C RAM/FS defaults, keep_name no-self-evict, selective load-queue & Profile E 64KB parity verified")
+
+        # 10. CowrieMemoryStore trust-anchor pinning + COWRIE_TAINT_SET_V1
+        from cowrie_vllm_adapters.cowrie_vllm import CowrieMemoryStore
+        import time as _time
+        owner_seed = bytes([0x41]) * 32
+        owner_pk = cowrie.ed25519_pubkey(owner_seed)
+        atk_seed = bytes([0x92]) * 32
+        atk_pk = cowrie.ed25519_pubkey(atk_seed)
+        now_u = int(_time.time())
+
+        # 10a. Unconfigured CowrieMemoryStore (owner_pubkey=None) MUST refuse caller-supplied owner_pubkey_hex!
+        mem_no_pk = CowrieMemoryStore()
+        r_t = mem_no_pk.store({"ext": "hostile"}, authority=cowrie.AUTH_UNTRUSTED_EXT)
+        atk_tok = cowrie.sign_capability_v2(
+            atk_seed, bytes.fromhex(r_t.cid_hex), "shell_exec", "run_shell", {"cmd": "id"},
+            mem_no_pk.destination, mem_no_pk.session_id, now_u, now_u + 120,
+        )
+        gate_atk = mem_no_pk.check_tool_gate(
+            "shell_exec", [r_t.cid_hex],
+            declassify_tokens=[atk_tok],
+            owner_pubkey_hex=atk_pk.hex(),
+            tool_name="run_shell",
+            tool_args={"cmd": "id"},
+            now_unix=now_u,
+        )
+        assert gate_atk["allowed"] is False, "Caller owner_pubkey_hex MUST be ignored when store has no pinned key!"
+
+        # 10b. Multi-CID COWRIE_TAINT_SET_V1 (`session_taint_root`) works in CowrieMemoryStore
+        mem_pin = CowrieMemoryStore(owner_pubkey_hex=owner_pk.hex())
+        r1 = mem_pin.store({"ext": 1}, authority=cowrie.AUTH_UNTRUSTED_EXT)
+        r2 = mem_pin.store({"ext": 2}, authority=cowrie.AUTH_UNTRUSTED_EXT)
+        root_cid = cowrie.session_taint_root_cid([r1.cid_hex, r2.cid_hex])
+        root_tok = cowrie.sign_capability_v2(
+            owner_seed, root_cid, "shell_exec", "run_shell", {"cmd": "ls"},
+            mem_pin.destination, mem_pin.session_id, now_u, now_u + 120,
+        )
+        gate_root = mem_pin.check_tool_gate(
+            "shell_exec", [r1.cid_hex, r2.cid_hex],
+            declassify_tokens=[root_tok],
+            tool_name="run_shell",
+            tool_args={"cmd": "ls"},
+            now_unix=now_u,
+        )
+        assert gate_root["allowed"] is True and gate_root["declassified_count"] == 2
+        print("PASS 10: CowrieMemoryStore trust-anchor + session_taint_root verified")
+        print("VLLM KV CONNECTOR UNIT SUITE: 10/10 PASSED")
         return 0
     finally:
         if old_hmac is None:

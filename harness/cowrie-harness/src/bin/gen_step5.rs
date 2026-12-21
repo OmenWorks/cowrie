@@ -550,7 +550,7 @@ fn main() {
                     "cid_hmac_tamper_precedence",
                     vec![set_bytes(75, &[0x01])],
                     "ERR_AUTH_MAC_MISMATCH",
-                    &["rust", "wasm", "bend"],
+                    &["rust", "wasm"],
                     None,
                     "unsigned CWSP with hmac_flag flipped 0->1 and no key -> ERR_AUTH_MAC_MISMATCH",
                 );
@@ -560,7 +560,7 @@ fn main() {
                     "cid_hmac_tamper_precedence",
                     vec![set_bytes(75, &[0x02])],
                     "ERR_NON_CANONICAL_FLAGS",
-                    &["rust", "wasm", "bend"],
+                    &["rust", "wasm"],
                     None,
                     "unsigned CWSP with hmac_flag=2 and no key -> ERR_NON_CANONICAL_FLAGS",
                 );
@@ -570,7 +570,7 @@ fn main() {
                     "cid_hmac_tamper_precedence",
                     vec![],
                     "ERR_AUTH_MAC_MISMATCH",
-                    &["rust", "wasm", "bend"],
+                    &["rust", "wasm"],
                     Some(TEST_HMAC_KEY),
                     "unsigned CWSP (hmac_flag=0) rejected when caller supplies an HMAC key -> ERR_AUTH_MAC_MISMATCH",
                 );
@@ -618,7 +618,7 @@ fn main() {
                     "cid_hmac_tamper_precedence",
                     vec![],
                     "ERR_AUTH_MAC_MISMATCH",
-                    &["rust", "wasm", "bend"],
+                    &["rust", "wasm"],
                     None,
                     "signed CWSP verified without HMAC key -> ERR_AUTH_MAC_MISMATCH",
                 );
@@ -698,277 +698,6 @@ fn main() {
                     &["rust", "wasm"],
                     Some(TEST_HMAC_KEY),
                     "signed CWSP (valid HMAC): Plane D footer tensor len mismatch -> ERR_CORRUPT_TRAILER",
-                );
-            }
-
-            "cwiv_2cluster" => {
-                let raw = &seed.raw;
-                let off_toc = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
-
-                check(
-                    &mut cases,
-                    "S5_cwiv_valid",
-                    "cwiv_index_poisoning",
-                    vec![],
-                    "OK",
-                    &["rust"],
-                    None,
-                    "valid k=2 dim=8 CWIV index emitted by write_colocated_ivf_shard",
-                );
-                // Header-derived padding/slack flips across ALL 5 slack regions of CWIV!
-                // FINDING-04 regression: ColocatedIvfReader::open + search_trusted reject non-zero slack.
-                for pad in &seed.padding_ranges {
-                    check(
-                        &mut cases,
-                        &format!("S5_cwiv_{}_slack_flip", pad.name),
-                        "cwiv_index_poisoning",
-                        vec![flip1(pad.start, 0x01)],
-                        "ERR_NON_ZERO_PAD",
-                        &["rust"],
-                        None,
-                        &format!(
-                            "FINDING-04 regression: flip in header-derived CWIV {} [{}..{}) rejected with ERR_NON_ZERO_PAD",
-                            pad.name, pad.start, pad.end
-                        ),
-                    );
-                }
-                check(
-                    &mut cases,
-                    "S5_cwiv_bad_magic",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(3, b"X")],
-                    "ERR_BAD_MAGIC",
-                    &["rust"],
-                    None,
-                    "CWIV magic corrupted to CWIX -> ERR_BAD_MAGIC",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_bad_ver",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(4, &[2, 0, 0, 0])],
-                    "ERR_UNSUPPORTED_VER",
-                    &["rust"],
-                    None,
-                    "CWIV version 2 -> ERR_UNSUPPORTED_VER",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_dim_zero",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(12, &[0, 0, 0, 0])],
-                    "ERR_INVALID_CONTRACT",
-                    &["rust"],
-                    None,
-                    "CWIV dim=0 -> ERR_INVALID_CONTRACT",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_unaligned_cent",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(16, &[0x01])],
-                    "ERR_UNALIGNED_ARENA",
-                    &["rust"],
-                    None,
-                    "CWIV off_cent unaligned -> ERR_UNALIGNED_ARENA",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_unaligned_toc",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(24, &[0x01])],
-                    "ERR_UNALIGNED_ARENA",
-                    &["rust"],
-                    None,
-                    "CWIV off_toc unaligned -> ERR_UNALIGNED_ARENA",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_toc_reserved_nz",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(off_toc + 20, &[0x01])],
-                    "ERR_NON_CANONICAL_FLAGS",
-                    &["rust"],
-                    None,
-                    "CWIV TOC[0].reserved (off_toc+20) != 0 -> ERR_NON_CANONICAL_FLAGS",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_toc_disk_off_before_toc",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(off_toc, &16384u64.to_le_bytes())],
-                    "ERR_UNALIGNED_ARENA",
-                    &["rust"],
-                    None,
-                    "CWIV TOC[0].disk_off < toc_end (points into centroids) -> ERR_UNALIGNED_ARENA",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_toc_disk_len_zero",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(off_toc + 8, &0u64.to_le_bytes())],
-                    "ERR_UNALIGNED_ARENA",
-                    &["rust"],
-                    None,
-                    "CWIV TOC[0].disk_len == 0 -> ERR_UNALIGNED_ARENA",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_toc_overlap_clusters",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(off_toc + 24, &raw[off_toc..off_toc + 8])],
-                    "ERR_INVALID_CONTRACT",
-                    &["rust"],
-                    None,
-                    "CWIV TOC[1].disk_off set equal to TOC[0].disk_off (overlapping clusters) -> ERR_INVALID_CONTRACT",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_toc_veccnt_exceeds_len",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(off_toc + 16, &1000u32.to_le_bytes())],
-                    "ERR_INVALID_CONTRACT",
-                    &["rust"],
-                    None,
-                    "CWIV TOC[0].vec_count=1000 (1000*24 > 16384 disk_len) -> ERR_INVALID_CONTRACT",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_toc_veccnt_u32_max",
-                    "cwiv_index_poisoning",
-                    vec![set_bytes(off_toc + 16, &u32::MAX.to_le_bytes())],
-                    "ERR_INVALID_CONTRACT",
-                    &["rust"],
-                    None,
-                    "CWIV TOC[0].vec_count=u32::MAX -> ERR_INVALID_CONTRACT",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwiv_trunc_mid_cluster",
-                    "prefix_truncation_sweep",
-                    vec![truncate_to(raw.len() - 64)],
-                    "ERR_TRUNCATED",
-                    &["rust"],
-                    None,
-                    "CWIV truncated 64 bytes before end of cluster 1 -> ERR_TRUNCATED",
-                );
-            }
-
-            "cwzm_zoned" => {
-                let raw = &seed.raw;
-                let pages_off = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
-                let zonemap_off = u64::from_le_bytes(raw[32..40].try_into().unwrap()) as usize;
-
-                check(
-                    &mut cases,
-                    "S5_cwzm_valid",
-                    "merkle_proof_forgery",
-                    vec![],
-                    "OK",
-                    &["rust"],
-                    None,
-                    "valid 4-record CWZM zoned shard emitted by write_zoned_shard",
-                );
-                // Header-derived padding ranges: hdr_reserved_12_16, hdr_pad, data_page0_pad, zonemap_tail_pad
-                for pad in &seed.padding_ranges {
-                    let exp = match pad.name.as_str() {
-                        "hdr_reserved_12_16" | "hdr_pad" => "ERR_NON_CANONICAL_FLAGS",
-                        "zonemap_tail_pad" => "ERR_NON_ZERO_PAD",
-                        _ => "ERR_ROOT_MISMATCH", // data_page0_pad hashed into page merkle_leaf
-                    };
-                    check(
-                        &mut cases,
-                        &format!("S5_cwzm_{}_flip", pad.name),
-                        "header_meta_padding_reserved",
-                        vec![flip1(pad.start, 0x01)],
-                        exp,
-                        &["rust"],
-                        None,
-                        &format!(
-                            "flip in header-derived CWZM {} [{}..{}) -> {}",
-                            pad.name, pad.start, pad.end, exp
-                        ),
-                    );
-                }
-                check(
-                    &mut cases,
-                    "S5_cwzm_bad_magic",
-                    "header_meta_padding_reserved",
-                    vec![set_bytes(3, b"X")],
-                    "ERR_BAD_MAGIC",
-                    &["rust"],
-                    None,
-                    "CWZM magic corrupted to CWZX -> ERR_BAD_MAGIC",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwzm_bad_ver",
-                    "header_meta_padding_reserved",
-                    vec![set_bytes(4, &[2, 0, 0, 0])],
-                    "ERR_UNSUPPORTED_VER",
-                    &["rust"],
-                    None,
-                    "CWZM version 2 -> ERR_UNSUPPORTED_VER",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwzm_record_cnt_zero",
-                    "header_meta_padding_reserved",
-                    vec![set_bytes(16, &0u64.to_le_bytes())],
-                    "ERR_INVALID_CONTRACT",
-                    &["rust"],
-                    None,
-                    "CWZM record_count=0 with page_count=1 (FORMAL-F17) -> ERR_INVALID_CONTRACT",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwzm_unaligned_zm_off",
-                    "header_meta_padding_reserved",
-                    vec![set_bytes(32, &[0x01])],
-                    "ERR_UNALIGNED_ARENA",
-                    &["rust"],
-                    None,
-                    "CWZM zonemap_off unaligned -> ERR_UNALIGNED_ARENA",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwzm_flip_data_page_payload",
-                    "merkle_proof_forgery",
-                    vec![flip1(pages_off + 100, 0x01)],
-                    "ERR_ROOT_MISMATCH",
-                    &["rust"],
-                    None,
-                    "1-bit flip inside CWZM data page 0 payload caught by page Merkle leaf -> ERR_ROOT_MISMATCH",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwzm_tamper_zone_fence",
-                    "merkle_proof_forgery",
-                    vec![flip1(zonemap_off, 0x01)],
-                    "ERR_ROOT_MISMATCH",
-                    &["rust"],
-                    None,
-                    "1-bit flip in Zone-Map min_key fence pointer caught by Merkle binding (L12) -> ERR_ROOT_MISMATCH",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwzm_flip_merkle_root",
-                    "merkle_proof_forgery",
-                    vec![flip1(50, 0x01)],
-                    "ERR_ROOT_MISMATCH",
-                    &["rust"],
-                    None,
-                    "1-bit flip in CWZM header Merkle root -> ERR_ROOT_MISMATCH",
-                );
-                check(
-                    &mut cases,
-                    "S5_cwzm_trunc",
-                    "prefix_truncation_sweep",
-                    vec![truncate_to(raw.len() - 16)],
-                    "ERR_TRUNCATED",
-                    &["rust"],
-                    None,
-                    "CWZM truncated 16 bytes before EOF -> ERR_TRUNCATED",
                 );
             }
 

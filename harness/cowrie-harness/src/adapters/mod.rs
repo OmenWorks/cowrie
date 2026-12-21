@@ -1,10 +1,8 @@
-//! Four oracle adapters behind the uniform `Oracle` trait:
+//! Three oracle adapters behind the uniform `Oracle` trait:
 //!   - `rust`: direct `cowrie-core` FFI + strict decode/re-encode lockstep
 //!   - `py`:   persistent wrapper around `tests/independent_cowr_oracle.py` (untouched)
 //!   - `wasm`: persistent Node.js wrapper around `cowrie_core.wasm` + `wasm/cowrie.mjs`
-//!   - `bend`: persistent Node.js wrapper around `cowrie_kernel_verified.mjs` (Bend 2.0.35) + optional Lean 4.34 lockstep
 
-pub mod bend;
 pub mod python;
 pub mod rust;
 pub mod wasm;
@@ -17,7 +15,6 @@ use crate::json::parse_json;
 use crate::ops::{decode_hex, encode_hex};
 use crate::oracle::{EvalContext, Outcome};
 
-pub use bend::BendLeanOracle;
 pub use python::PythonOracle;
 pub use rust::RustOracle;
 pub use wasm::WasmOracle;

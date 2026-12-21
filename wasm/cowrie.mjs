@@ -2,7 +2,7 @@
  * Zero-dependency ESM JavaScript / Browser / Node.js SDK for `cowrie_core.wasm` (`wasm32-unknown-unknown`).
  * Provides canonical Plane A framing, zero-alloc wire verification, progressive R0/R1/R2 lenses,
  * 16 KB CWRF shard + StatePage HMAC verification, sticky 0x80 taint propagation, and RFC 8032 Ed25519
- * owner-declassification signatures (`COWRIE_DECLASSIFY_V1`).
+ * scoped single-use capability tokens (`COWRIE_CAP_V2`).
  */
 
 export const AUTH_SYS_POLICY = 0x01;
@@ -75,11 +75,19 @@ export function fromHex(hex) {
 }
 
 export async function createCowrieWasm(wasmBytesOrResponse) {
-  const result =
-    wasmBytesOrResponse instanceof Uint8Array || wasmBytesOrResponse instanceof ArrayBuffer
-      ? await WebAssembly.instantiate(wasmBytesOrResponse, {})
-      : await WebAssembly.instantiateStreaming(wasmBytesOrResponse, {});
-  const ex = result.instance.exports;
+  let instance;
+  if (wasmBytesOrResponse instanceof WebAssembly.Module) {
+    instance = await WebAssembly.instantiate(wasmBytesOrResponse, {});
+  } else if (wasmBytesOrResponse instanceof WebAssembly.Instance) {
+    instance = wasmBytesOrResponse;
+  } else if (wasmBytesOrResponse instanceof Uint8Array || wasmBytesOrResponse instanceof ArrayBuffer) {
+    const result = await WebAssembly.instantiate(wasmBytesOrResponse, {});
+    instance = result.instance;
+  } else {
+    const result = await WebAssembly.instantiateStreaming(wasmBytesOrResponse, {});
+    instance = result.instance;
+  }
+  const ex = instance.exports;
 
   const u8Mem = () => new Uint8Array(ex.memory.buffer);
   const dvMem = () => new DataView(ex.memory.buffer);
@@ -369,50 +377,6 @@ export async function createCowrieWasm(wasmBytesOrResponse) {
       } finally {
         ex.cowrie_wasm_free(outPtr, 32);
       }
-    },
-
-    signDeclassification(seed32, targetCid34, action, expiryUnixSecs) {
-      if (!(seed32 instanceof Uint8Array) || seed32.length !== 32 || !(targetCid34 instanceof Uint8Array) || targetCid34.length !== 34) {
-        throw new Error("Invalid seed or CID length");
-      }
-      const actCode = resolveActionCode(action);
-      const exp = toU64BigInt(expiryUnixSecs, "expiryUnixSecs");
-      const sigPtr = ex.cowrie_wasm_alloc(64);
-      try {
-        const rc = withBytes(
-          seed32,
-          (sp) =>
-            withBytes(targetCid34, (cp) =>
-              ex.cowrie_declassify_sign(sp, cp, actCode, exp, sigPtr)
-            ),
-          true
-        );
-        check(rc);
-        return u8Mem().slice(sigPtr, sigPtr + 64);
-      } finally {
-        ex.cowrie_wasm_free(sigPtr, 64);
-      }
-    },
-
-    verifyDeclassification(pubkey32, targetCid34, action, expiryUnixSecs, sig64, nowUnixSecs) {
-      if (
-        !(pubkey32 instanceof Uint8Array) || pubkey32.length !== 32 ||
-        !(targetCid34 instanceof Uint8Array) || targetCid34.length !== 34 ||
-        !(sig64 instanceof Uint8Array) || sig64.length !== 64
-      ) {
-        throw new Error("Invalid pubkey, CID, or signature length");
-      }
-      const actCode = resolveActionCode(action);
-      const exp = toU64BigInt(expiryUnixSecs, "expiryUnixSecs");
-      const now = toU64BigInt(nowUnixSecs, "nowUnixSecs");
-      const rc = withBytes(pubkey32, (pkp) =>
-        withBytes(targetCid34, (cp) =>
-          withBytes(sig64, (sgp) =>
-            ex.cowrie_declassify_verify(pkp, cp, actCode, exp, sgp, now)
-          )
-        )
-      );
-      return rc === 0;
     },
 
     canonicalArgsHash(args) {

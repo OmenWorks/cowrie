@@ -4,10 +4,10 @@ Matches the finalized architectural split:
   - Shared core: canonical `COWR` wire, `0x80` causal taint, Capability V2 (`COWRIE_CAP_V2`),
     fail-closed StatePage pin/Merkle verification (`verify_hash=True` always on), and `S3` capsules.
   - Profile E (Edge / Local Workstation): `durable=True` (`btrfs`/local NVMe), `min_statepage_ctx_tokens=4096`,
-    grammar-gated local `B2-b` virtualization (`16 KB`), `A2-Split` on, durable single-use nonce ledger.
+    targeted large-log `B2-b` virtualization (`64 KB`), `A2-Split` on, durable single-use nonce ledger.
   - Profile C (Cloud / Multi-Tenant Serving): `durable=False` (`/dev/shm` restart/swap or dedicated local NVMe),
     StatePage hard-gated OFF below `32,768` tokens (`65,536` recommended for dense 8B) and hard-gated OFF on
-    `overlayfs`, `MambaSpec` fail-closed, `B2-b` off on cached APIs, stateless challenge-nonce or durable nonces.
+    `overlayfs`, `MambaSpec` fail-closed, `B2-b` off on cached APIs, durable `CWNL0002` / Durable Object nonces.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ class CowrieProfile:
     dense_8b_recommended_min_ctx_tokens: int = 4096
     refuse_overlayfs: bool = False
     mamba_fail_closed: bool = True
-    b2b_virtualize_bytes: int = 16_384
+    b2b_virtualize_bytes: int = 65_536
     a2_split_enabled: bool = True
     s3_capsules_enabled: bool = True
     max_cap_ttl_secs: int = 300
@@ -60,7 +60,7 @@ PROFILE_E = CowrieProfile(
     dense_8b_recommended_min_ctx_tokens=4096,
     refuse_overlayfs=False,
     mamba_fail_closed=True,
-    b2b_virtualize_bytes=16_384,
+    b2b_virtualize_bytes=65_536,
     a2_split_enabled=True,
     s3_capsules_enabled=True,
     max_cap_ttl_secs=300,
@@ -74,7 +74,7 @@ PROFILE_E = CowrieProfile(
         "COWRIE_STATEPAGE_DURABLE": "1",
         "COWRIE_MIN_CTX_TOKENS": "4096",
         "COWRIE_REFUSE_OVERLAYFS": "0",
-        "COWRIE_VIRTUALIZE_BYTES": "16384",
+        "COWRIE_VIRTUALIZE_BYTES": "65536",
         "COWRIE_MAX_CAP_TTL_SECS": "300",
     },
 )
@@ -94,7 +94,7 @@ PROFILE_C = CowrieProfile(
     a2_split_enabled=True,
     s3_capsules_enabled=True,
     max_cap_ttl_secs=300,
-    nonce_mode="stateless_challenge",
+    nonce_mode="durable_nonce_ledger",
     recommended_storage="/dev/shm (restart/swap) or dedicated local NVMe (never overlayfs)",
     env_defaults={
         "COWRIE_PROFILE": "cloud",

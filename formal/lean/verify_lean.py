@@ -12,9 +12,9 @@ Runs all 5 formal assurance stages for Cowrie v1.2 (Lean 4.34 Edition):
   3. 26 Planted-False Kernel Mutant Controls (`LM01`..`LM26`, tested in isolated scratch overlay dirs via
      `LEAN_PATH=<overlay>:.lake/build/lib/lean` leaving `Cowrie/Laws.lean` and `Cowrie/Proofs.lean` untouched)
      PLUS 16 machine-checked semantic counterexample refutations (`Cowrie/Refutations.lean`).
-  4. 3-Way Non-Bolt-On Differential Lockstep (`formal/lean/differential_3way.mjs`): runs 2,000+ randomized
-     & adversarial vectors asserting 100% agreement across Lean 4.34 native `cowrie-lean-oracle` <->
-     Bend 2.0.35 `cowrie_kernel_verified.mjs` <-> Rust/WASM `cowrie_core.wasm`.
+  4. Lean 4 <-> Rust/WASM Differential Lockstep (`formal/lean/differential_3way.mjs`): runs 1,664
+     randomized & adversarial vectors asserting 100% agreement across Lean 4.34 native
+     `cowrie-lean-oracle` <-> Rust/WASM `cowrie_core.wasm`.
   5. Writes verified cryptographic receipt `receipts/receipt_v1_2_formal_lean.json`.
 """
 
@@ -32,9 +32,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 LEAN_DIR = ROOT / "formal" / "lean"
-LEAN_BIN_DIR = Path(os.environ.get("LEAN_BIN_DIR", "/home/omen/toolchains/lean-4.34.0/lean-4.34.0-linux/bin"))
+_LAKE_ON_PATH = shutil.which("lake")
+_DEFAULT_LEAN_BIN = (
+    Path(_LAKE_ON_PATH).resolve().parent
+    if _LAKE_ON_PATH
+    else Path.home() / "toolchains" / "lean-4.34.0" / "lean-4.34.0-linux" / "bin"
+)
+LEAN_BIN_DIR = Path(os.environ.get("LEAN_BIN_DIR", str(_DEFAULT_LEAN_BIN)))
 CARGO_TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "/tmp/cowrie-cargo-target"))
-BEND_MJS = CARGO_TARGET / "cowrie_kernel_verified.mjs"
 WASM_BIN = CARGO_TARGET / "wasm32-unknown-unknown" / "release" / "cowrie_core.wasm"
 
 
@@ -429,13 +434,13 @@ def run_stage3_mutant_controls(scratch: Path) -> dict:
     }
 
 
-def run_stage4_three_way_lockstep() -> dict:
+def run_stage4_lean_wasm_lockstep() -> dict:
     lean_bin = LEAN_DIR / ".lake" / "build" / "bin" / "cowrie-lean-oracle"
     assert lean_bin.exists(), f"Missing native Lean oracle binary: {lean_bin}"
-    assert BEND_MJS.exists(), f"Missing Bend compiled MJS: {BEND_MJS} (run Bend verify first)"
-    assert WASM_BIN.exists(), f"Missing WASM binary: {WASM_BIN} (run make wasm first)"
+    wasm_path = WASM_BIN if WASM_BIN.exists() else (ROOT / "wasm" / "cowrie_core.wasm")
+    assert wasm_path.exists(), f"Missing WASM binary: {wasm_path} (run make wasm first)"
     res = subprocess.run(
-        ["node", str(LEAN_DIR / "differential_3way.mjs"), str(lean_bin), str(BEND_MJS), str(WASM_BIN)],
+        ["node", str(LEAN_DIR / "differential_3way.mjs"), str(lean_bin), str(wasm_path)],
         capture_output=True, text=True, check=True,
     )
     return json.loads(res.stdout.strip())
@@ -447,7 +452,7 @@ def main() -> None:
         s1 = run_stage1_build()
         s2 = run_stage2_kernel_and_axioms()
         s3 = run_stage3_mutant_controls(scratch)
-        s4 = run_stage4_three_way_lockstep()
+        s4 = run_stage4_lean_wasm_lockstep()
 
         tracked = [
             "lean-toolchain",
@@ -473,7 +478,7 @@ def main() -> None:
             "stage1_lake_build": s1,
             "stage2_kernel_and_axiom_audit": s2,
             "stage3_planted_false_mutant_controls": s3,
-            "stage4_three_way_differential_lockstep": s4,
+            "stage4_lean_wasm_differential_lockstep": s4,
             "verdict": "PASS",
         }
         receipt_path = ROOT / "receipts" / "receipt_v1_2_formal_lean.json"

@@ -13,7 +13,7 @@
       "variant": "BadMagic",
       "name": "ERR_BAD_MAGIC",
       "code": 2,
-      "meaning": "Frame or container magic bytes do not match expected COWR, CWRF, CWSP, CWIV, CWZM, or CWAL signature."
+      "meaning": "Frame or container magic bytes do not match expected COWR, CWRF, CWSP, or CWAL signature."
     },
     {
       "variant": "UnsupportedVer",
@@ -115,7 +115,7 @@
       "variant": "UnalignedArena",
       "name": "ERR_UNALIGNED_ARENA",
       "code": 19,
-      "meaning": "Plane C arena, tensor, IVF block, or StatePage offset is not 16 KB-aligned (% 16384 != 0)."
+      "meaning": "Plane C arena, tensor, or StatePage offset is not 16 KB-aligned (% 16384 != 0)."
     },
     {
       "variant": "NonZeroPad",

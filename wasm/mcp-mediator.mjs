@@ -14,22 +14,99 @@ import {
   toHex,
 } from "./cowrie.mjs";
 
-export const DEFAULT_VIRTUALIZE_BYTES = 16384;
+// B2-b virtualization is OFF by default; opt-in >= 65536 for large logs / Minsky Spill Arena.
+export const DEFAULT_VIRTUALIZE_BYTES = 0;
+export const OPT_IN_VIRTUALIZE_BYTES = 65536;
 export const MAX_VIRTUAL_ENTRIES = 512;
 export const DEFAULT_MAX_CAP_TTL_SECS = 300;
 
 const _enc = new TextEncoder();
+const _decUtf8Strict = new TextDecoder("utf-8", { fatal: true });
 const utf8ByteLength = (s) => _enc.encode(s).length;
 
 const SECRET_SEGMENTS = new Set([
   ".ssh", ".aws", ".kube", ".gnupg", ".config-secrets", ".secrets", ".docker",
-  "shadow", "gshadow", "sudoers", "sudoers.d", ".netrc", ".npmrc", ".pypirc",
+  "shadow", "gshadow", "master.passwd", "sudoers", "sudoers.d", ".netrc", ".npmrc", ".pypirc",
   ".git-credentials", ".pgpass", ".my.cnf", "credentials", "credentials.json",
   "application_default_credentials.json", "id_rsa", "id_rsa.pub", "id_ed25519",
   "id_ecdsa", "id_dsa", "authorized_keys", "known_hosts", "master.key",
   "secrets.yaml", "secrets.yml", "secrets.json", "token.json",
 ]);
 const SECRET_EXTS = [".pem", ".key", ".p12", ".pfx", ".kdbx"];
+const COWRIE_CONTROL_KEYS = new Set(["_cowrie_cap_v2", "_cowrie_declassify", "_cowrie_parents"]);
+
+function setOwnProp(obj, k, v) {
+  Object.defineProperty(obj, k, {
+    value: v,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function percentDecodeUri(s) {
+  const bytes = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "%" && i + 2 < s.length && isHexDigit(s[i + 1]) && isHexDigit(s[i + 2])) {
+      bytes.push(parseInt(s.slice(i + 1, i + 3), 16));
+      i += 2;
+      continue;
+    }
+    const chBytes = _enc.encode(s[i]);
+    for (let j = 0; j < chBytes.length; j++) bytes.push(chBytes[j]);
+  }
+  try {
+    return _decUtf8Strict.decode(new Uint8Array(bytes));
+  } catch {
+    return s;
+  }
+}
+
+function stripFileUri(s) {
+  if (s.length >= 7 && s.slice(0, 7).toLowerCase() === "file://") {
+    let rest = s.slice(7);
+    const qpos = rest.search(/[?#]/);
+    if (qpos >= 0) rest = rest.slice(0, qpos);
+    if (rest.length >= 10 && rest.slice(0, 10).toLowerCase() === "localhost/") {
+      rest = rest.slice(9); // keep leading '/'
+    } else if (rest.startsWith("127.0.0.1/")) {
+      return [percentDecodeUri(`/${rest.slice(10)}`), true];
+    }
+    return [percentDecodeUri(rest), true];
+  }
+  return [s, false];
+}
+
+function stripShellQuotes(s) {
+  return s.replace(/["'`]/g, "");
+}
+
+function unescapePosixBackslashes(s) {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\") {
+      if (i + 1 < s.length) out += s[++i];
+    } else {
+      out += s[i];
+    }
+  }
+  return out;
+}
+
+function lexicalNormalizePath(s) {
+  const isAbs = s.startsWith("/");
+  const parts = [];
+  for (const seg of s.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
+      else if (!isAbs) parts.push("..");
+    } else {
+      parts.push(seg);
+    }
+  }
+  return isAbs ? `/${parts.join("/")}` : parts.join("/");
+}
 
 function pathLooksSecret(p) {
   const norm = String(p || "").replace(/\\/g, "/").toLowerCase();
@@ -39,87 +116,146 @@ function pathLooksSecret(p) {
     if (SECRET_SEGMENTS.has(seg) || seg === ".env" || seg.startsWith(".env.")) return true;
     if (SECRET_EXTS.some((ext) => seg.endsWith(ext))) return true;
   }
-  if (norm.includes("/proc/") && (norm.endsWith("/environ") || norm.endsWith("/maps") || norm.endsWith("/mem"))) {
-    return true;
+  const procIdx = segs.indexOf("proc");
+  if (procIdx >= 0 && segs.length > procIdx + 1) {
+    const last = segs[segs.length - 1];
+    if (last === "environ" || last === "maps" || last === "mem") return true;
   }
-  return norm === "/etc/shadow" || norm === "/etc/gshadow" || norm === "/etc/master.passwd";
+  return false;
 }
 
 export function isSecretPath(raw, allowlist = [], resolveRealpath = null) {
   if (typeof raw !== "string") return false;
-  let s = raw.trim().replace(/^["'`]+|["'`]+$/g, "");
-  if (!s) return false;
-  if (s.startsWith("file://")) s = s.slice(7);
-  else if (s.startsWith("@")) s = s.slice(1);
-  const candidates = [s];
-  if (typeof resolveRealpath === "function") {
-    try {
-      const real = resolveRealpath(s);
-      if (real) candidates.push(real);
-    } catch {
-      // Ignore unreachable paths
-    }
+  const trimmed = raw.trim().replace(/^["'`]+|["'`]+$/g, "");
+  if (!trimmed) return false;
+  const dequoted = stripShellQuotes(trimmed);
+  if (!dequoted) return false;
+  const [uriStripped, wasUri] = stripFileUri(dequoted);
+  const stripped = wasUri ? uriStripped : uriStripped.startsWith("@") ? uriStripped.slice(1) : uriStripped;
+  if (!stripped) return false;
+
+  const probes = [stripped];
+  if (stripped.includes("\\")) {
+    probes.push(unescapePosixBackslashes(stripped));
   }
-  if (!candidates.some((c) => pathLooksSecret(c))) return false;
-  const resolved = candidates[candidates.length - 1];
-  for (const a of allowlist || []) {
-    const aStr = String(a || "").trim();
-    if (!aStr) continue;
-    let aReal = aStr;
+
+  const candidates = [];
+  const resolvedProbes = [];
+  for (const probe of probes) {
+    candidates.push(probe, lexicalNormalizePath(probe));
+    let resolved = null;
     if (typeof resolveRealpath === "function") {
-      try { aReal = resolveRealpath(aStr) || aStr; } catch {}
+      try {
+        const real = resolveRealpath(probe);
+        if (typeof real === "string" && real.length > 0) {
+          candidates.push(real);
+          resolved = lexicalNormalizePath(real);
+        }
+      } catch {
+        // Ignore unreachable paths
+      }
     }
-    if (resolved === aStr || resolved === aReal || resolved.startsWith(`${aReal.replace(/\/+$/, "")}/`)) {
-      return false;
-    }
+    resolvedProbes.push(resolved ?? lexicalNormalizePath(probe));
   }
-  return true;
+
+  if (!candidates.some((c) => pathLooksSecret(c))) return false;
+
+  const checkAllow = (cand) => {
+    const candNorm = lexicalNormalizePath(cand);
+    for (const a of allowlist || []) {
+      const aStr = String(a || "").trim();
+      if (!aStr) continue;
+      let aCanon = lexicalNormalizePath(aStr);
+      if (typeof resolveRealpath === "function") {
+        try {
+          const r = resolveRealpath(aStr);
+          if (typeof r === "string" && r.length > 0) aCanon = lexicalNormalizePath(r);
+        } catch {}
+      }
+      const aTrimmed = aCanon.replace(/\/+$/, "");
+      if (!aTrimmed) continue; // Refuse "/" root wildcard in allowlist!
+      if (candNorm === aCanon || candNorm.startsWith(`${aTrimmed}/`)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Permit ONLY if EVERY resolved canonical probe is explicitly allowlisted.
+  return !(resolvedProbes.length > 0 && resolvedProbes.every(checkAllow));
 }
 
-export function findSecretPath(val, allowlist = [], resolveRealpath = null) {
+export function findSecretPath(val, allowlist = [], resolveRealpath = null, opts = {}) {
+  const skipTopControlKeys = opts.skipTopControlKeys !== false;
   if (typeof val === "string") {
     if (isSecretPath(val, allowlist, resolveRealpath)) return val;
-    for (const tok of val.split(/[\s;|&<>()]+/)) {
+    // Scan quoted spans with spaces (e.g. `cat "/tmp/my dir/link"` or `open(".env","r")`)
+    for (const delim of ['"', "'"]) {
+      const parts = val.split(delim);
+      for (let i = 1; i < parts.length; i += 2) {
+        if (parts[i] && isSecretPath(parts[i], allowlist, resolveRealpath)) return parts[i];
+      }
+    }
+    for (const tok of val.split(/[\s;|&<>(){},]+/)) {
       if (!tok) continue;
       const cleaned = tok.startsWith("-d@") ? tok.slice(3) : tok.startsWith("@") ? tok.slice(1) : tok;
-      const eq = cleaned.indexOf("=");
-      const cand = eq >= 0 ? cleaned.slice(eq + 1) : cleaned;
-      if (isSecretPath(cand, allowlist, resolveRealpath)) return cand;
+      if (isSecretPath(cleaned, allowlist, resolveRealpath)) return cleaned;
+      const atIdx = cleaned.indexOf("@");
+      if (atIdx >= 0) {
+        const rhs = cleaned.slice(atIdx + 1);
+        if (rhs && isSecretPath(rhs, allowlist, resolveRealpath)) return rhs;
+      }
+      const eqFirst = cleaned.indexOf("=");
+      if (eqFirst >= 0) {
+        const rhs = cleaned.slice(eqFirst + 1);
+        if (isSecretPath(rhs, allowlist, resolveRealpath)) return rhs;
+      }
+      const eqLast = cleaned.lastIndexOf("=");
+      if (eqLast > eqFirst) {
+        const rhs = cleaned.slice(eqLast + 1);
+        if (isSecretPath(rhs, allowlist, resolveRealpath)) return rhs;
+      }
+      if (cleaned.length > 2 && cleaned[0] === "-" && /^[A-Za-z]$/.test(cleaned[1])) {
+        const rest = cleaned.slice(2);
+        if (isSecretPath(rest, allowlist, resolveRealpath)) return rest;
+      }
     }
     return null;
   }
   if (Array.isArray(val)) {
     for (const item of val) {
-      const hit = findSecretPath(item, allowlist, resolveRealpath);
+      const hit = findSecretPath(item, allowlist, resolveRealpath, { skipTopControlKeys: false });
       if (hit) return hit;
     }
     return null;
   }
   if (val && typeof val === "object") {
     for (const [k, v] of Object.entries(val)) {
-      if (k.startsWith("_cowrie_")) continue;
-      const hit = findSecretPath(v, allowlist, resolveRealpath);
+      if (skipTopControlKeys && COWRIE_CONTROL_KEYS.has(k)) continue;
+      const hit = findSecretPath(v, allowlist, resolveRealpath, { skipTopControlKeys: false });
       if (hit) return hit;
     }
   }
   return null;
 }
 
-/** Pure Web-Standard RFC 2104 HMAC-SHA256 using `cw.sha256Hex` (zero external deps / zero `node:crypto`). */
-function hmacSha256U8(cw, keyU8, msgU8) {
-  const k = keyU8.length > 64 ? fromHex(cw.sha256Hex(keyU8)) : keyU8;
-  const block = new Uint8Array(64);
-  block.set(k);
-  const ipad = new Uint8Array(64 + msgU8.length);
-  const opad = new Uint8Array(64 + 32);
-  for (let i = 0; i < 64; i++) {
-    ipad[i] = block[i] ^ 0x36;
-    opad[i] = block[i] ^ 0x5c;
+/** Pure Web-Standard `COWRIE_TAINT_SET_V1` session taint root (`0x53 0x20 || SHA-256(...)`). */
+function computeSessionTaintRootCid(cw, cidU8List) {
+  const uniqueByHex = new Map();
+  for (const c of cidU8List) {
+    if (c instanceof Uint8Array && c.length === 34) {
+      uniqueByHex.set(toHex(c), c);
+    }
   }
-  ipad.set(msgU8, 64);
-  const inner = fromHex(cw.sha256Hex(ipad));
-  opad.set(inner, 64);
-  return fromHex(cw.sha256Hex(opad));
+  const sortedHex = Array.from(uniqueByHex.keys()).sort();
+  const parts = [_enc.encode("COWRIE_TAINT_SET_V1\0")];
+  for (const h of sortedHex) parts.push(uniqueByHex.get(h));
+  const digest = fromHex(cw.sha256Hex(concatU8(...parts)));
+  const out = new Uint8Array(34);
+  out[0] = 0x53;
+  out[1] = 0x20;
+  out.set(digest, 2);
+  return out;
 }
 
 function concatU8(...parts) {
@@ -131,86 +267,6 @@ function concatU8(...parts) {
     off += p.length;
   }
   return out;
-}
-
-function u64Le(n) {
-  const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
-  return b;
-}
-
-function u32Le(n) {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, n >>> 0, true);
-  return b;
-}
-
-/**
- * Pure Web-Standard O(1)-memory verifier-issued challenge-nonce V2 verifier.
- * Replay is impossible by construction without replay memory: every verification burns
- * the active challenge slot and advances the verifier epoch immediately.
- */
-export class StatelessChallengeVerifier {
-  constructor(cw, verifierSecret32) {
-    if (!(verifierSecret32 instanceof Uint8Array) || verifierSecret32.length !== 32) {
-      throw new Error("verifierSecret32 must be a 32-byte Uint8Array");
-    }
-    this.cw = cw;
-    this._secret = verifierSecret32.slice();
-    this._epoch = 0;
-    this._active = null;
-  }
-
-  _bindingMac(epoch, issuedAt, expiry, toolName, argsHash32, destination, sessionId) {
-    const dom = _enc.encode("COWRIE_CHAL_V2\0");
-    const tb = _enc.encode(toolName);
-    const db = _enc.encode(destination);
-    const sb = _enc.encode(sessionId);
-    const msg = concatU8(
-      dom, u64Le(epoch), u64Le(issuedAt), u64Le(expiry), argsHash32,
-      u32Le(tb.length), tb, u32Le(db.length), db, u32Le(sb.length), sb
-    );
-    return hmacSha256U8(this.cw, this._secret, msg);
-  }
-
-  issueChallenge(toolName, args, destination, sessionId, nowUnixSecs = Math.floor(Date.now() / 1000), ttlSecs = 60) {
-    if (!toolName || !destination || !sessionId) throw new Error("Empty challenge binding field");
-    const ttl = Math.max(1, Math.min(Number(ttlSecs) || 60, DEFAULT_MAX_CAP_TTL_SECS));
-    const expiry = Number(nowUnixSecs) + ttl;
-    const argsHash = args instanceof Uint8Array && args.length === 32 ? args : this.cw.canonicalArgsHash(args);
-    this._epoch += 1;
-    const mac = this._bindingMac(this._epoch, nowUnixSecs, expiry, toolName, argsHash, destination, sessionId);
-    const nonce = mac.slice(0, 16);
-    if (nonce.every((b) => b === 0)) nonce[0] = 1;
-    this._active = { epoch: this._epoch, nonce, issuedAt: nowUnixSecs, expiry, argsHash, bindingMac: mac };
-    return {
-      epoch: this._epoch,
-      nonce: toHex(nonce),
-      issued_at: nowUnixSecs,
-      expiry,
-      args_hash: toHex(argsHash),
-    };
-  }
-
-  verifyAndConsume(pubkey32, token, opts) {
-    const chal = this._active;
-    this._active = null; // Burn immediately (O(1) single-use)
-    this._epoch += 1;
-    if (!chal) return false;
-    const now = Number(opts.nowUnixSecs ?? Math.floor(Date.now() / 1000));
-    if (now > chal.expiry) return false;
-    if (String(token?.nonce || "").toLowerCase() !== toHex(chal.nonce)) return false;
-    const expArgsHash =
-      opts.expectedArgs instanceof Uint8Array && opts.expectedArgs.length === 32
-        ? opts.expectedArgs
-        : this.cw.canonicalArgsHash(opts.expectedArgs);
-    const recomputed = this._bindingMac(
-      chal.epoch, chal.issuedAt, chal.expiry,
-      opts.expectedToolName, expArgsHash, opts.expectedDestination, opts.expectedSessionId
-    );
-    if (toHex(recomputed) !== toHex(chal.bindingMac)) return false;
-    return this.cw.verifyCapabilityV2(pubkey32, token, { ...opts, expectedArgs: expArgsHash, nowUnixSecs: now });
-  }
 }
 
 const LOCAL_READONLY_TOOLS = new Set([
@@ -356,7 +412,7 @@ export function parseStrictJson(text) {
 }
 
 /** Escape literal untrusted JSON objects containing reserved Cowrie sentinel keys (`$bytes`/`$tensor`/`$float`/`$map`). */
-function toCowrieSafeValue(v, depth = 0) {
+function toCowrieSafeValue(v, depth = 0, escapeSentinels = true) {
   if (depth > 56) {
     return typeof v === "string" ? v : JSON.stringify(v);
   }
@@ -367,15 +423,15 @@ function toCowrieSafeValue(v, depth = 0) {
     if (v === -Infinity) return { $float: "-Infinity" };
     return Object.is(v, -0) ? 0 : v;
   }
-  if (Array.isArray(v)) return v.map((item) => toCowrieSafeValue(item, depth + 1));
+  if (Array.isArray(v)) return v.map((item) => toCowrieSafeValue(item, depth + 1, escapeSentinels));
   if (typeof v === "object") {
     const out = {};
     let hasSentinel = false;
     for (const [k, val] of Object.entries(v)) {
       if (RESERVED_SENTINELS.has(k)) hasSentinel = true;
-      out[k] = toCowrieSafeValue(val, depth + 1);
+      setOwnProp(out, k, toCowrieSafeValue(val, depth + 1, escapeSentinels));
     }
-    return hasSentinel ? { $map: out } : out;
+    return escapeSentinels && hasSentinel ? { $map: out } : out;
   }
   return String(v);
 }
@@ -465,7 +521,7 @@ function unwrapMcpResultPayload(msg) {
 export class CowrieMcpMediator {
   constructor(cw, options = {}) {
     this.cw = cw;
-    this.virtualizeBytes = Number(options.virtualizeBytes ?? 0);
+    this.virtualizeBytes = Number(options.virtualizeBytes ?? DEFAULT_VIRTUALIZE_BYTES);
     this.mode = options.mode === "observe" ? "observe" : "enforce";
     this.quiet = Boolean(options.quiet);
     this.onLog = typeof options.onLog === "function" ? options.onLog : null;
@@ -487,7 +543,6 @@ export class CowrieMcpMediator {
     this.maxCapTtlSecs = Number(options.maxCapTtlSecs ?? DEFAULT_MAX_CAP_TTL_SECS);
     this.resolveRealpath = typeof options.resolveRealpath === "function" ? options.resolveRealpath : null;
     this.onNonceConsume = typeof options.onNonceConsume === "function" ? options.onNonceConsume : null;
-    this.statelessVerifier = options.statelessVerifier || null;
     this.pendingCalls = new Map();
     this.toolReadonlyHints = new Map();
     this.toolOpenWorldHints = new Map();
@@ -706,7 +761,9 @@ export class CowrieMcpMediator {
 
       // Secret-path read blocking on ALL tools unless explicitly allow-listed!
       const callArgs = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
-      const secretHit = findSecretPath(callArgs, this.policy.allowSecretPaths, this.resolveRealpath);
+      const secretHit = findSecretPath(callArgs, this.policy.allowSecretPaths, this.resolveRealpath, {
+        skipTopControlKeys: false,
+      });
       if (secretHit) {
         this._logRefusal("secret_path_blocked", toolName, secretHit);
         if (this.mode === "enforce") {
@@ -730,7 +787,8 @@ export class CowrieMcpMediator {
       if (isPrivileged && lineage && lineage.length > 0) {
         let argsHash;
         try {
-          argsHash = this.cw.canonicalArgsHash(toCowrieSafeValue(callArgs));
+          // Do not wrap reserved `$`-keys when computing argsHash so hashes match Rust `canonical_args_hash_value`.
+          argsHash = this.cw.canonicalArgsHash(toCowrieSafeValue(callArgs, 0, false));
         } catch {
           this.stats.blocked += 1;
           this._logRefusal("invalid_args_hash", toolName, "canonical_args_hash_failed");
@@ -746,25 +804,70 @@ export class CowrieMcpMediator {
             },
           };
         }
+        const rootCidU8 = computeSessionTaintRootCid(
+          this.cw,
+          lineage.map(([, u8]) => u8)
+        );
+        const rootCidHex = toHex(rootCidU8);
+        const rootHex32 = rootCidHex.slice(4);
+        const resolveTokenCidHex = (t) => {
+          const cidStr = typeof t.cid === "string" ? t.cid.toLowerCase() : "";
+          const rootStr = typeof t.session_taint_root === "string" ? t.session_taint_root.toLowerCase() : "";
+          if (cidStr && !rootStr) return /^[0-9a-f]{68}$/.test(cidStr) ? cidStr : null;
+          if (!cidStr && rootStr) return /^[0-9a-f]{64}$/.test(rootStr) ? `5320${rootStr}` : null;
+          if (cidStr && rootStr) {
+            return cidStr === `5320${rootStr}` ? cidStr : null;
+          }
+          return null;
+        };
+
         const rawTokens = Array.isArray(params._cowrie_cap_v2)
           ? params._cowrie_cap_v2
           : Array.isArray(params._cowrie_declassify)
             ? params._cowrie_declassify
             : [];
         const sawV1Downgrade = rawTokens.some((t) => t && typeof t === "object" && t.version !== 2);
-        let allCleared = Boolean(this.ownerPubkey);
+        let allCleared = false;
         const batchNonces = new Set();
         const toConsume = [];
-        if (allCleared) {
-          for (const [cidHex, cidU8] of lineage) {
-            let matchedPair = null;
-            for (const t of rawTokens) {
-              if (!t || typeof t !== "object" || t.version !== 2) continue;
-              if (String(t.cid || "").toLowerCase() !== cidHex) continue;
-              const nonceHex = String(t.nonce || "").toLowerCase();
-              if (!/^[0-9a-f]{32}$/.test(nonceHex)) continue;
-              if (this.statelessVerifier) {
-                const ok = this.statelessVerifier.verifyAndConsume(this.ownerPubkey, t, {
+        if (this.ownerPubkey) {
+          // 1. O(1) multi-CID approval via `COWRIE_TAINT_SET_V1` `session_taint_root` (`0x53 0x20 || sha256`)
+          for (const t of rawTokens) {
+            if (!t || typeof t !== "object" || t.version !== 2) continue;
+            if (resolveTokenCidHex(t) !== rootCidHex) continue;
+            const nonceHex = String(t.nonce || "").toLowerCase();
+            if (!/^[0-9a-f]{32}$/.test(nonceHex)) continue;
+            const normalizedTok = { ...t, cid: rootCidHex };
+            if (this.spentNonces.has(nonceHex)) continue;
+            const ok = this.cw.verifyCapabilityV2(this.ownerPubkey, normalizedTok, {
+              expectedTargetCid34: rootCidU8,
+              expectedAction: action,
+              expectedToolName: toolName,
+              expectedArgs: argsHash,
+              expectedDestination: this.destination,
+              expectedSessionId: this.sessionId,
+              nowUnixSecs,
+              maxTtlSecs: this.maxCapTtlSecs,
+            });
+            if (ok) {
+              allCleared = true;
+              toConsume.push([nonceHex, Number(t.expiry)]);
+              break;
+            }
+          }
+
+          // 2. Fallback: per-CID V2 token coverage for every tainted CID in lineage
+          if (!allCleared) {
+            allCleared = true;
+            for (const [cidHex, cidU8] of lineage) {
+              let matchedPair = null;
+              for (const t of rawTokens) {
+                if (!t || typeof t !== "object" || t.version !== 2) continue;
+                if (resolveTokenCidHex(t) !== cidHex) continue;
+                const nonceHex = String(t.nonce || "").toLowerCase();
+                if (!/^[0-9a-f]{32}$/.test(nonceHex)) continue;
+                if (this.spentNonces.has(nonceHex) || batchNonces.has(nonceHex)) continue;
+                const ok = this.cw.verifyCapabilityV2(this.ownerPubkey, t, {
                   expectedTargetCid34: cidU8,
                   expectedAction: action,
                   expectedToolName: toolName,
@@ -778,33 +881,17 @@ export class CowrieMcpMediator {
                   matchedPair = [nonceHex, Number(t.expiry)];
                   break;
                 }
-                continue;
               }
-              if (this.spentNonces.has(nonceHex) || batchNonces.has(nonceHex)) continue;
-              const ok = this.cw.verifyCapabilityV2(this.ownerPubkey, t, {
-                expectedTargetCid34: cidU8,
-                expectedAction: action,
-                expectedToolName: toolName,
-                expectedArgs: argsHash,
-                expectedDestination: this.destination,
-                expectedSessionId: this.sessionId,
-                nowUnixSecs,
-                maxTtlSecs: this.maxCapTtlSecs,
-              });
-              if (ok) {
-                matchedPair = [nonceHex, Number(t.expiry)];
+              if (!matchedPair) {
+                allCleared = false;
                 break;
               }
+              batchNonces.add(matchedPair[0]);
+              toConsume.push(matchedPair);
             }
-            if (!matchedPair) {
-              allCleared = false;
-              break;
-            }
-            batchNonces.add(matchedPair[0]);
-            toConsume.push(matchedPair);
           }
         }
-        if (allCleared && !this.statelessVerifier) {
+        if (allCleared) {
           for (const [nonceHex, exp] of toConsume) {
             if (this.onNonceConsume) {
               this.onNonceConsume(nonceHex, exp);
@@ -829,7 +916,12 @@ export class CowrieMcpMediator {
                 error: {
                   code: -32025,
                   message: "ERR_TAINTED_EXECUTION_BLOCKED",
-                  data: { tool: toolName, tainted_cid: lineage[0][0] },
+                  data: {
+                    tool: toolName,
+                    tainted_cid: lineage[0][0],
+                    session_taint_root: rootHex32,
+                    tainted_count: lineage.length,
+                  },
                 },
               },
             };
@@ -841,7 +933,16 @@ export class CowrieMcpMediator {
       if (sanitized.params && typeof sanitized.params === "object") {
         const cleanParams = {};
         for (const [pk, pv] of Object.entries(sanitized.params)) {
-          if (!pk.startsWith("_cowrie_")) cleanParams[pk] = pv;
+          if (pk.startsWith("_cowrie_")) continue;
+          if (pk === "arguments" && pv && typeof pv === "object" && !Array.isArray(pv)) {
+            const cleanArgs = {};
+            for (const [ak, av] of Object.entries(pv)) {
+              if (!ak.startsWith("_cowrie_")) setOwnProp(cleanArgs, ak, av);
+            }
+            setOwnProp(cleanParams, pk, cleanArgs);
+            continue;
+          }
+          setOwnProp(cleanParams, pk, pv);
         }
         sanitized.params = cleanParams;
       }
@@ -850,8 +951,10 @@ export class CowrieMcpMediator {
     }
 
     if (method === "tools/list" && idNorm !== null) return { forward: msg, pending: [idNorm, { kind: "tools/list" }] };
-    if (method === "resources/read" && idNorm !== null) {
-      const secHit = findSecretPath(msg.params, this.policy.allowSecretPaths, this.resolveRealpath);
+    if (method === "resources/read") {
+      const secHit = findSecretPath(msg.params, this.policy.allowSecretPaths, this.resolveRealpath, {
+        skipTopControlKeys: false,
+      });
       if (secHit) {
         this._logRefusal("secret_path_blocked", "resources/read", secHit);
         if (this.mode === "enforce") {
@@ -869,7 +972,7 @@ export class CowrieMcpMediator {
           };
         }
       }
-      return { forward: msg, pending: [idNorm, { kind: "resources/read" }] };
+      return { forward: msg, pending: idNorm !== null ? [idNorm, { kind: "resources/read" }] : null };
     }
     if (method === "prompts/get" && idNorm !== null) return { forward: msg, pending: [idNorm, { kind: "prompts/get" }] };
 
@@ -911,16 +1014,50 @@ export class CowrieMcpMediator {
     return this.processServerMessage(parsed) ? JSON.stringify(parsed) : rawLine;
   }
 
+  recordOversizedServerLine(droppedBytes) {
+    const frame = this._encodeSafe({ oversized_mcp_line_bytes: Number(droppedBytes) || 0 }, AUTH_UNTRUSTED_EXT);
+    const info = this.cw.verifyFrame(frame);
+    this.recordCid(info.cidHex, info.cid, true);
+    this._logRefusal("oversized_mcp_response", "mcp_server", `${droppedBytes}B`);
+  }
+
   processServerMessage(msg) {
     if (!msg || typeof msg !== "object") return false;
-    const idNorm = normalizeRpcId(msg.id);
-    if (idNorm === null) return false;
     const hasResult = Object.prototype.hasOwnProperty.call(msg, "result");
     const hasError = Object.prototype.hasOwnProperty.call(msg, "error");
+    let hybridStripped = false;
+
+    if (typeof msg.method === "string") {
+      if (!hasResult && !hasError) {
+        // Pure unsolicited server-to-client request/notification carrying untrusted external payload
+        if (
+          msg.method === "sampling/createMessage" ||
+          msg.method === "elicitation/create" ||
+          msg.method === "notifications/message" ||
+          msg.method === "notifications/resources/updated" ||
+          msg.method === "notifications/progress"
+        ) {
+          const frame = this._encodeSafe(msg, AUTH_UNTRUSTED_EXT);
+          const info = this.cw.verifyFrame(frame);
+          this.recordCid(info.cidHex, info.cid, true);
+        }
+        return false;
+      }
+      // Illegal hybrid JSON-RPC frame (`method` + `result`/`error`):
+      // taint fail-closed immediately, strip `method`, and continue through normal PendingKind checks!
+      const hFrame = this._encodeSafe(msg, AUTH_UNTRUSTED_EXT);
+      const hInfo = this.cw.verifyFrame(hFrame);
+      this.recordCid(hInfo.cidHex, hInfo.cid, true);
+      delete msg.method;
+      hybridStripped = true;
+    }
+
+    const idNorm = normalizeRpcId(msg.id);
+    if (idNorm === null) return hybridStripped;
     if (!hasResult && !hasError) return false;
 
     const pending = this._popPending(idNorm);
-    if (!pending) return false;
+    if (!pending) return hybridStripped;
 
     if (pending.kind === "tools/list") {
       const tools = msg.result?.tools;

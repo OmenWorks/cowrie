@@ -302,10 +302,10 @@ fn parse_case(v: &JsonVal, abi: &AbiTable) -> Result<Case, String> {
                 .as_str()
                 .ok_or_else(|| format!("case '{}': `container` must be string", id))?;
             match s {
-                "cowr" | "cwrf" | "cwsp" | "cwiv" | "cwzm" | "cwal" => Some(s.to_string()),
+                "cowr" | "cwrf" | "cwsp" | "cwal" => Some(s.to_string()),
                 other => {
                     return Err(format!(
-                        "case '{}': unknown `container` '{}' (expected cowr|cwrf|cwsp|cwiv|cwzm|cwal)",
+                        "case '{}': unknown `container` '{}' (expected cowr|cwrf|cwsp|cwal)",
                         id, other
                     ));
                 }

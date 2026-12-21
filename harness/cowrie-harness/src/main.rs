@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cowrie_harness::abi::AbiTable;
-use cowrie_harness::adapters::{BendLeanOracle, PythonOracle, RustOracle, WasmOracle};
+use cowrie_harness::adapters::{PythonOracle, RustOracle, WasmOracle};
 use cowrie_harness::alloc_count::CountingAlloc;
 use cowrie_harness::manifest::load_manifest_path;
 use cowrie_harness::oracle::Oracle;
@@ -88,7 +88,7 @@ fn main() -> ExitCode {
             "--verbose" | "-v" => verbose = true,
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: cowrie-harness [--manifest <path>] [--err-codes <path>] [--oracles rust,py,wasm,bend] [--witness-out <path>] [--verbose]"
+                    "Usage: cowrie-harness [--manifest <path>] [--err-codes <path>] [--oracles rust,py,wasm] [--witness-out <path>] [--verbose]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -122,21 +122,18 @@ fn main() -> ExitCode {
     let rust = RustOracle::new();
     let py = PythonOracle::new(&root);
     let wasm = WasmOracle::new(&root);
-    let bend = BendLeanOracle::new(&root);
 
     eprintln!(
-        "[oracles] rust={} | py={} | wasm={} | bend={}",
+        "[oracles] rust={} | py={} | wasm={}",
         rust.detail(),
         py.detail(),
-        wasm.detail(),
-        bend.detail()
+        wasm.detail()
     );
 
     let oracles: Vec<Box<dyn Oracle>> = vec![
         Box::new(rust),
         Box::new(py),
         Box::new(wasm),
-        Box::new(bend),
     ];
 
     let opts = RunOptions {

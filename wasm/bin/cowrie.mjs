@@ -22,15 +22,24 @@ import {
   fromHex,
   toHex,
 } from "../cowrie.mjs";
-import { DEFAULT_VIRTUALIZE_BYTES, runStdioMcpProxy } from "../mcp-proxy.mjs";
+import { DEFAULT_VIRTUALIZE_BYTES, OPT_IN_VIRTUALIZE_BYTES, runStdioMcpProxy } from "../mcp-proxy.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PKG_VERSION = "1.3.1";
+const PKG_VERSION = "2.0.0";
 
-function isExecutableFile(p) {
+function isExecutableFile(p, requireOwner = false) {
   try {
-    const st = fs.statSync(p);
+    const st = fs.lstatSync(p);
     if (!st.isFile()) return false;
+    if (process.platform !== "win32") {
+      if ((st.mode & 0o002) !== 0) return false;
+      if (requireOwner) {
+        if ((st.mode & 0o020) !== 0) return false;
+        if (typeof process.getuid === "function" && st.uid !== process.getuid() && st.uid !== 0) {
+          return false;
+        }
+      }
+    }
     fs.accessSync(p, fs.constants.X_OK);
     return true;
   } catch {
@@ -38,14 +47,35 @@ function isExecutableFile(p) {
   }
 }
 
+function shellQuote(s) {
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, "'\"'\"'")}'`;
+}
+
+function extractFirstShardFrame(cw, buf) {
+  cw.verifyShard(buf);
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const frameCount = dv.getUint32(8, true);
+  const footerOff = Number(dv.getBigUint64(48, true));
+  if (frameCount < 1 || footerOff + 44 > buf.length) {
+    throw new Error("ERR_TRUNCATED: shard contains no frames");
+  }
+  const off = Number(dv.getBigUint64(footerOff, true));
+  const len = dv.getUint32(footerOff + 8, true);
+  if (off + len > buf.length) {
+    throw new Error("ERR_TRUNCATED: frame 0 out of shard bounds");
+  }
+  return buf.subarray(off, off + len);
+}
+
 function findNativeBinary() {
-  if (process.env.COWRIE_BIN && isExecutableFile(process.env.COWRIE_BIN)) {
+  if (process.env.COWRIE_BIN && isExecutableFile(process.env.COWRIE_BIN, true)) {
     return process.env.COWRIE_BIN;
   }
   const binName = process.platform === "win32" ? "cowrie.exe" : "cowrie";
   const targetDir = process.env.CARGO_TARGET_DIR || "/tmp/cowrie-cargo-target";
   const localBuilt = path.join(targetDir, "release", binName);
-  if (isExecutableFile(localBuilt)) {
+  if (isExecutableFile(localBuilt, true)) {
     return localBuilt;
   }
   return null;
@@ -140,7 +170,7 @@ async function main() {
     let policy = {};
     let mode = "enforce";
     let quiet = false;
-    let virtualizeBytes = 0;
+    let virtualizeBytes = DEFAULT_VIRTUALIZE_BYTES;
     let sep = -1;
     let i = 1;
     while (i < args.length) {
@@ -183,14 +213,14 @@ async function main() {
         i += 2;
       } else if (args[i] === "--audit-wal" && i + 1 < args.length) {
         process.stderr.write(
-          "cowrie(wasm): --audit-wal requires the native `cowrie` binary (`pip install cowrie-ai`); continuing in-memory\n"
+          "ERR_AUDIT_WAL_UNSUPPORTED: --audit-wal requires the native `cowrie` binary (`pip install cowrie-ai`); refusing to continue without WAL auditing\n"
         );
-        i += 2;
+        process.exit(2);
       } else if (args[i] === "--trust-server-annotations") {
         process.stderr.write("[cowrie][warn] --trust-server-annotations is ignored in v1.3\n");
         i += 1;
       } else if (args[i] === "--virtualize") {
-        virtualizeBytes = DEFAULT_VIRTUALIZE_BYTES;
+        virtualizeBytes = OPT_IN_VIRTUALIZE_BYTES;
         i += 1;
       } else if (args[i] === "--virtualize-bytes" && i + 1 < args.length) {
         virtualizeBytes = Number(args[i + 1]);
@@ -220,7 +250,7 @@ async function main() {
     let client = "cursor";
     let binMode = "cowrie";
     let modeArg = null;
-    let virtualize = true;
+    let virtualize = false;
     let trustAnn = false;
     let sep = -1;
     let i = 1;
@@ -259,7 +289,8 @@ async function main() {
     if (trustAnn) proxyArgs.push("--trust-server-annotations");
     proxyArgs.push("--", ...targetCmd);
     if (client === "claude-code") {
-      process.stdout.write(`claude mcp add ${serverName} -- ${command} ${proxyArgs.join(" ")}\n`);
+      const quoted = proxyArgs.map(shellQuote).join(" ");
+      process.stdout.write(`claude mcp add ${shellQuote(serverName)} -- ${command} ${quoted}\n`);
     } else {
       process.stdout.write(
         `${JSON.stringify({ mcpServers: { [serverName]: { command, args: proxyArgs } } }, null, 2)}\n`
@@ -313,13 +344,7 @@ async function main() {
     const buf = new Uint8Array(fs.readFileSync(args[1]));
     const frame = buf[0] === 0x43 && buf[1] === 0x4f && buf[2] === 0x57 && buf[3] === 0x52
       ? buf
-      : (() => {
-          cw.verifyShard(buf);
-          const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-          const off = Number(dv.getBigUint64(16, true));
-          const len = Number(dv.getBigUint64(24, true));
-          return buf.subarray(off, off + len);
-        })();
+      : extractFirstShardFrame(cw, buf);
     if (tier === "r2-compact") process.stdout.write(cw.projectR2Compact(frame));
     else process.stdout.write(`${cw.projectLens(frame, tier, 0)}${tier === "r0" || tier === "r3" ? "\n" : ""}`);
     return;
@@ -330,13 +355,7 @@ async function main() {
     const buf = new Uint8Array(fs.readFileSync(args[1]));
     const frame = buf[0] === 0x43 && buf[1] === 0x4f && buf[2] === 0x57 && buf[3] === 0x52
       ? buf
-      : (() => {
-          cw.verifyShard(buf);
-          const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-          const off = Number(dv.getBigUint64(16, true));
-          const len = Number(dv.getBigUint64(24, true));
-          return buf.subarray(off, off + len);
-        })();
+      : extractFirstShardFrame(cw, buf);
     process.stdout.write(`${cw.extractField(frame, args[2])}\n`);
     return;
   }
@@ -360,19 +379,6 @@ async function main() {
   if (cmd === "ed25519-pubkey") {
     const seedHex = args[1] === "--seed-file" ? fs.readFileSync(args[2], "utf8").trim() : args[1];
     process.stdout.write(`${toHex(cw.ed25519Pubkey(fromHex(seedHex)))}\n`);
-    return;
-  }
-
-  if (cmd === "declassify-sign") {
-    let seedHex, cidHex, act, exp;
-    if (args[1] === "--seed-file") {
-      seedHex = fs.readFileSync(args[2], "utf8").trim();
-      [cidHex, act, exp] = [args[3], args[4], args[5]];
-    } else {
-      [seedHex, cidHex, act, exp] = [args[1], args[2], args[3], args[4]];
-    }
-    const sig = cw.signDeclassification(fromHex(seedHex), fromHex(cidHex), act, BigInt(exp));
-    process.stdout.write(`${toHex(sig)}\n`);
     return;
   }
 

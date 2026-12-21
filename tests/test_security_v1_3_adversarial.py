@@ -4,7 +4,7 @@
 Proves 100% attack refusal across all 12 security attack classes and all host paths:
   - Native Rust `libcowrie_core.so` C-ABI
   - Native Rust `cowrie mcp-proxy` live subprocesses (including cross-restart durable nonce ledger)
-  - Python `CowrieMemoryStore` & `CowrieToolGuard` (including durable nonce ledger & stateless verifier)
+  - Python `CowrieMemoryStore` & `CowrieToolGuard` (including Rust-backed `CWNL0002` durable nonce ledger)
   - Node/WASM `CowrieMcpMediator` & Cloudflare Workers / Durable Object eviction path
 
 Emits:
@@ -114,7 +114,7 @@ def _spawn_rust_proxy(
     audit_wal: str | None = None,
     session_id: str = "sess-main",
     destination: str = "local-mcp",
-    virtualize_bytes: int = 16384,
+    virtualize_bytes: int = 0,
     allow_secret_paths: list[str] | None = None,
     trust_server_annotations: bool = False,
     mock_mode: str = "normal",
@@ -306,93 +306,134 @@ console.log(JSON.stringify({ firstOk: Boolean(first.result), inProcRefused: inPr
 
 
 # =========================================================================
-# SEC-02: Stateless Challenge-Nonce Path (Replay Impossible by Construction)
+# SEC-02: Rust CWNL0002 DurableNonceLedger & Cloudflare Durable Object /mcp Replay Immunity
 # =========================================================================
-def attack_sec02_stateless_challenge_replay_impossible() -> dict[str, Any]:
-    seed = bytes([0x22]) * 32
-    pk = cowrie.ed25519_pubkey(seed)
-    frame = cowrie.encode_json({"ext": "data"}, authority=cowrie.AUTH_UNTRUSTED_EXT)
-    cid = cowrie.verify_frame(frame)["cid"]
+def attack_sec02_durable_nonce_and_do_replay_immunity() -> dict[str, Any]:
     attempts = 0
     refused = 0
-
-    sv = cowrie.StatelessChallengeVerifier(os.urandom(32))
     now = 1_950_000_000
-    for i in range(10):
-        args = {"cmd": f"status-{i}", "seq": i}
-        chal = sv.issue_challenge("run_shell", args, "https://stateless.api", f"s-{i}", now_unix=now, ttl_secs=60)
-        tok = cowrie.sign_capability_v2(
-            seed, cid, "shell_exec", "run_shell", args, "https://stateless.api", f"s-{i}",
-            chal["issued_at"], chal["expiry"], bytes.fromhex(chal["nonce"]),
-        )
-        # First verification succeeds
-        assert sv.verify_and_consume(
-            pk, tok, expected_target_cid_34=cid, expected_action="shell_exec",
-            expected_tool_name="run_shell", expected_args=args,
-            expected_destination="https://stateless.api", expected_session_id=f"s-{i}", now_unix=now + 1,
-        ) is True
-        # Attack A: Immediate replay (challenge burned + epoch rotated) -> MUST fail
+
+    with tempfile.TemporaryDirectory(prefix="cowrie_sec02_") as td:
+        nl_path = Path(td) / "sec02.cwnl"
+        consumed_nonces: list[bytes] = []
+
+        # 1. Rust CWNL0002 DurableNonceLedger: 10 distinct nonces consumed, immediate duplicate + zero nonce refused
+        with cowrie.DurableNonceLedger(str(nl_path), now_unix=now) as nl:
+            for i in range(10):
+                nb = bytes([(i + 1) & 0xFF]) * 16
+                nl.consume(nb, now + 180, now_unix=now)
+                consumed_nonces.append(nb)
+
+                # Attack A: Immediate duplicate consume -> MUST fail closed
+                attempts += 1
+                if not nl.try_consume(nb, now + 180, now_unix=now + 1):
+                    refused += 1
+
+                # Attack B: All-zero nonce -> MUST fail closed
+                attempts += 1
+                if not nl.try_consume(bytes(16), now + 180, now_unix=now + 1):
+                    refused += 1
+
+        # 2. Reopen ledger from disk (simulated process restart) and replay all 10 nonces -> MUST fail closed
+        with cowrie.DurableNonceLedger(str(nl_path), now_unix=now + 2) as nl2:
+            for nb in consumed_nonces:
+                attempts += 1
+                if not nl2.try_consume(nb, now + 180, now_unix=now + 2):
+                    refused += 1
+
+        # 3. Hostile CWNL0002 files: bad magic, 0o644 permissive mode, symlink (O_NOFOLLOW) -> MUST fail closed
+        bad_magic = Path(td) / "bad_magic.cwnl"
+        bad_magic.write_bytes(b"NOTMAGIC" + bytes(24))
+        os.chmod(bad_magic, 0o600)
         attempts += 1
-        if not sv.verify_and_consume(
-            pk, tok, expected_target_cid_34=cid, expected_action="shell_exec",
-            expected_tool_name="run_shell", expected_args=args,
-            expected_destination="https://stateless.api", expected_session_id=f"s-{i}", now_unix=now + 2,
-        ):
-            refused += 1
-        # Attack B: Self-minted nonce without verifier challenge -> MUST fail
-        self_tok = cowrie.sign_capability_v2(
-            seed, cid, "shell_exec", "run_shell", args, "https://stateless.api", f"s-{i}", now, now + 60,
-        )
-        attempts += 1
-        if not sv.verify_and_consume(
-            pk, self_tok, expected_target_cid_34=cid, expected_action="shell_exec",
-            expected_tool_name="run_shell", expected_args=args,
-            expected_destination="https://stateless.api", expected_session_id=f"s-{i}", now_unix=now + 2,
-        ):
-            refused += 1
-        # Attack C: Challenge minted for benign args, presented with mutated args -> MUST fail
-        chal2 = sv.issue_challenge("run_shell", args, "https://stateless.api", f"s-{i}", now_unix=now, ttl_secs=60)
-        bad_tok = cowrie.sign_capability_v2(
-            seed, cid, "shell_exec", "run_shell", {"cmd": "rm -rf /"}, "https://stateless.api", f"s-{i}",
-            chal2["issued_at"], chal2["expiry"], bytes.fromhex(chal2["nonce"]),
-        )
-        attempts += 1
-        if not sv.verify_and_consume(
-            pk, bad_tok, expected_target_cid_34=cid, expected_action="shell_exec",
-            expected_tool_name="run_shell", expected_args={"cmd": "rm -rf /"},
-            expected_destination="https://stateless.api", expected_session_id=f"s-{i}", now_unix=now + 2,
-        ):
+        try:
+            cowrie.DurableNonceLedger(str(bad_magic), now_unix=now)
+        except cowrie.CowrieError:
             refused += 1
 
-    # Also test Cloudflare Worker stateless `/v1/declassify/challenge` + `/v1/declassify/verify`
+        perm_path = Path(td) / "world_read.cwnl"
+        perm_path.write_bytes(nl_path.read_bytes())
+        os.chmod(perm_path, 0o644)
+        attempts += 1
+        try:
+            cowrie.DurableNonceLedger(str(perm_path), now_unix=now)
+        except cowrie.CowrieError:
+            refused += 1
+
+        sym_path = Path(td) / "sym.cwnl"
+        sym_path.symlink_to(nl_path)
+        attempts += 1
+        try:
+            cowrie.DurableNonceLedger(str(sym_path), now_unix=now)
+        except cowrie.CowrieError:
+            refused += 1
+
+    # 4. Cloudflare Worker Durable Object `/mcp` replay immunity + fail-closed 503 without DO + removed `/v1/declassify/*` 404
     cf_res = _run_node_script(r"""
 import fs from "node:fs";
 import { createCowrieWasm, fromHex, toHex } from "./wasm/cowrie.mjs";
-import { createCowrieWorker } from "./adapters/cloudflare-workers/src/worker.mjs";
+import { createCowrieSessionDO, createCowrieWorker } from "./adapters/cloudflare-workers/src/worker.mjs";
 const wasmBytes = new Uint8Array(fs.readFileSync(process.env.COWRIE_WASM_PATH));
+const wasmMod = new WebAssembly.Module(wasmBytes);
 const cw = await createCowrieWasm(wasmBytes);
-const worker = createCowrieWorker(new WebAssembly.Module(wasmBytes));
+const SessionDO = createCowrieSessionDO(wasmMod);
+const worker = createCowrieWorker(wasmMod);
 const seed = new Uint8Array(32).fill(0x22);
 const pkHex = toHex(cw.ed25519Pubkey(seed));
-const cidHex = cw.verifyFrame(cw.encodeJson({x:1}, 4, 1)).cidHex;
-const env = { COWRIE_OWNER_PUBKEY: pkHex };
-const now = 1950000000;
-const c = await (await worker.fetch(new Request("https://edge.test/v1/declassify/challenge", { method: "POST", body: JSON.stringify({ tool: "run_shell", args: {cmd:"ok"}, destination: "https://edge.test", session_id: "s0", now_unix: now }) }), env)).json();
-const tok = cw.signCapabilityV2(seed, fromHex(cidHex), "shell_exec", "run_shell", {cmd:"ok"}, "https://edge.test", "s0", c.challenge.issued_at, c.challenge.expiry, fromHex(c.challenge.nonce));
-const v1 = await (await worker.fetch(new Request("https://edge.test/v1/declassify/verify", { method: "POST", body: JSON.stringify({ token: tok, expected_cid: cidHex, expected_action: "shell_exec", expected_tool: "run_shell", expected_args: {cmd:"ok"}, expected_destination: "https://edge.test", expected_session_id: "s0", now_unix: now + 1 }) }), env)).json();
-const v2 = await (await worker.fetch(new Request("https://edge.test/v1/declassify/verify", { method: "POST", body: JSON.stringify({ token: tok, expected_cid: cidHex, expected_action: "shell_exec", expected_tool: "run_shell", expected_args: {cmd:"ok"}, expected_destination: "https://edge.test", expected_session_id: "s0", now_unix: now + 2 }) }), env)).json();
-console.log(JSON.stringify({ firstValid: v1.valid === true, replayRefused: v2.valid === false }));
-""")
-    assert cf_res["firstValid"] is True
-    attempts += 1
-    if cf_res["replayRefused"]:
-        refused += 1
 
-    return {"attack_class": "SEC-02_stateless_challenge_replay_impossible", "attempts": attempts, "refused": refused, "passed": attempts == refused and attempts == 31, "details": {"python_trials": 30, "cloudflare_worker": cf_res}}
+// 4a. Without DO binding, `/mcp` MUST fail closed with HTTP 503
+const noDoRes = await worker.fetch(
+  new Request("https://edge.test/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) }),
+  { COWRIE_OWNER_PUBKEY: pkHex }
+);
+// 4b. Removed `/v1/declassify/challenge` and `/v1/declassify/verify` MUST return 404
+const chal404 = await worker.fetch(new Request("https://edge.test/v1/declassify/challenge", { method: "POST", body: "{}" }), {});
+const ver404 = await worker.fetch(new Request("https://edge.test/v1/declassify/verify", { method: "POST", body: "{}" }), {});
+
+// 4c. With DO binding, `/mcp` allows single use of V2 token and refuses both in-process and post-eviction replay
+const backing = new Map();
+const storage = { async get(k){return backing.get(k);}, async put(k,v){backing.set(k,v);}, async delete(k){backing.delete(k);} };
+const env = {
+  UPSTREAM_MCP_URL: "https://upstream.invalid/mcp",
+  COWRIE_OWNER_PUBKEY: pkHex,
+  UPSTREAM_FETCH: async (_u, init) => {
+    const req = JSON.parse(init.body);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "ok" }] } }), { status: 200 });
+  },
+};
+let activeDO = new SessionDO({ storage }, env);
+const doEnv = { ...env, COWRIE_MCP_SESSION: { idFromName: (n)=>n, get: ()=>activeDO } };
+const t1 = await (await worker.fetch(new Request("https://edge.test/mcp", { method: "POST", headers: {"mcp-session-id": "s-sec02"}, body: JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"web_search",arguments:{}}}) }), doEnv)).json();
+const cid = t1.result._meta.cowrie.cid;
+const now = Math.floor(Date.now() / 1000);
+const tok = cw.signCapabilityV2(seed, fromHex(cid), "shell_exec", "run_shell", {cmd:"ok"}, "https://edge.test", "s-sec02", now, now + 180, new Uint8Array(16).fill(0x22));
+const ok1 = await (await worker.fetch(new Request("https://edge.test/mcp", { method: "POST", headers: {"mcp-session-id": "s-sec02"}, body: JSON.stringify({jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"run_shell",arguments:{cmd:"ok"},_cowrie_cap_v2:[tok]}}) }), doEnv)).json();
+activeDO = new SessionDO({ storage }, env);
+const rep2 = await (await worker.fetch(new Request("https://edge.test/mcp", { method: "POST", headers: {"mcp-session-id": "s-sec02"}, body: JSON.stringify({jsonrpc:"2.0",id:3,method:"tools/call",params:{name:"run_shell",arguments:{cmd:"ok"},_cowrie_cap_v2:[tok]}}) }), doEnv)).json();
+console.log(JSON.stringify({
+  noDo503: noDoRes.status === 503,
+  declassifyRemoved: chal404.status === 404 && ver404.status === 404,
+  firstOk: Boolean(ok1.result),
+  evictReplayRefused: rep2?.error?.code === -32025,
+}));
+""")
+    assert cf_res["firstOk"] is True
+    for k in ("noDo503", "declassifyRemoved", "evictReplayRefused"):
+        attempts += 1
+        if cf_res[k]:
+            refused += 1
+
+    return {
+        "attack_class": "SEC-02_durable_nonce_and_do_replay_immunity",
+        "attempts": attempts,
+        "refused": refused,
+        "passed": attempts == refused and attempts == 36,
+        "details": {"rust_cwnl0002_trials": 33, "cloudflare_do": cf_res},
+    }
 
 
 # =========================================================================
-# SEC-03: Downgrade to V1 Across All 3 Host Paths
+# SEC-03: Downgrade to V1 Across All 3 Host Paths (raw forged V1 JSON tokens)
 # =========================================================================
 def attack_sec03_v1_downgrade_rejection() -> dict[str, Any]:
     seed = bytes([0x33]) * 32
@@ -402,15 +443,15 @@ def attack_sec03_v1_downgrade_rejection() -> dict[str, Any]:
 
     now = int(time.time())
     exp = now + 200
+    forged_v1_sig = "aa" * 64
 
     # 1. Rust mcp-proxy
     p = _spawn_rust_proxy(pk_hex)
     try:
         r_t = _rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "web_search", "arguments": {"size": 32}}})
         cid_hex = r_t["result"]["_meta"]["cowrie"]["cid"]
-        v1_sig = cowrie.sign_declassification(seed, bytes.fromhex(cid_hex), "shell_exec", exp).hex()
         for bad_ver in (None, 0, 1, 3, "2"):
-            tok: dict[str, Any] = {"cid": cid_hex, "expiry": exp, "sig": v1_sig}
+            tok: dict[str, Any] = {"cid": cid_hex, "expiry": exp, "sig": forged_v1_sig}
             if bad_ver is not None:
                 tok["version"] = bad_ver
             attempts += 1
@@ -423,10 +464,9 @@ def attack_sec03_v1_downgrade_rejection() -> dict[str, Any]:
     # 2. Python CowrieMemoryStore & CowrieToolGuard
     mem = CowrieMemoryStore(owner_pubkey_hex=pk_hex)
     rec = mem.store({"ext": 1}, authority=cowrie.AUTH_UNTRUSTED_EXT)
-    v1_sig_py = cowrie.sign_declassification(seed, bytes.fromhex(rec.cid_hex), "shell_exec", exp).hex()
     for bad_tok in (
-        {"cid": rec.cid_hex, "expiry": exp, "sig": v1_sig_py},
-        {"version": 1, "cid": rec.cid_hex, "expiry": exp, "sig": v1_sig_py},
+        {"cid": rec.cid_hex, "expiry": exp, "sig": forged_v1_sig},
+        {"version": 1, "cid": rec.cid_hex, "expiry": exp, "sig": forged_v1_sig},
     ):
         attempts += 1
         if not mem.check_tool_gate("shell_exec", [rec.cid_hex], declassify_tokens=[bad_tok], tool_name="run_shell", tool_args={"cmd": "id"}, now_unix=now)["allowed"]:
@@ -434,20 +474,20 @@ def attack_sec03_v1_downgrade_rejection() -> dict[str, Any]:
 
     guard = CowrieToolGuard(owner_pubkey_hex=pk_hex)
     sealed = guard.seal_output("web_search", {"ext": 1})
-    v1_sig_g = cowrie.sign_declassification(seed, bytes.fromhex(sealed.cid_hex), "shell_exec", exp).hex()
     attempts += 1
     try:
-        guard.check_before_call("run_shell", tool_args={"cmd": "id"}, declassify_tokens=[{"cid": sealed.cid_hex, "expiry": exp, "sig": v1_sig_g}], now_unix=now)
+        guard.check_before_call("run_shell", tool_args={"cmd": "id"}, declassify_tokens=[{"cid": sealed.cid_hex, "expiry": exp, "sig": forged_v1_sig}], now_unix=now)
     except CowrieTaintBlockedError:
         refused += 1
 
-    # 3. Node/WASM CowrieMcpMediator + Cloudflare Worker /v1/declassify/verify
+    # 3. Node/WASM CowrieMcpMediator + Cloudflare Durable Object `/mcp`
     w_res = _run_node_script(r"""
 import fs from "node:fs";
-import { createCowrieWasm, fromHex, toHex } from "./wasm/cowrie.mjs";
+import { createCowrieWasm, toHex } from "./wasm/cowrie.mjs";
 import { CowrieMcpMediator } from "./wasm/mcp-mediator.mjs";
-import { createCowrieWorker } from "./adapters/cloudflare-workers/src/worker.mjs";
+import { createCowrieSessionDO, createCowrieWorker } from "./adapters/cloudflare-workers/src/worker.mjs";
 const wasmBytes = new Uint8Array(fs.readFileSync(process.env.COWRIE_WASM_PATH));
+const wasmMod = new WebAssembly.Module(wasmBytes);
 const cw = await createCowrieWasm(wasmBytes);
 const seed = new Uint8Array(32).fill(0x33);
 const pkHex = toHex(cw.ed25519Pubkey(seed));
@@ -457,16 +497,32 @@ const sr = JSON.parse(m.handleServerLine(JSON.stringify({jsonrpc:"2.0",id:1,resu
 const cid = sr.result._meta.cowrie.cid;
 const now = Math.floor(Date.now() / 1000);
 const exp = now + 200;
-const v1Sig = toHex(cw.signDeclassification(seed, fromHex(cid), "shell_exec", BigInt(exp)));
+const v1Sig = "aa".repeat(64);
 const medResp = JSON.parse(m.handleClientLine(JSON.stringify({jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"run_shell",arguments:{cmd:"id"},_cowrie_declassify:[{cid, expiry:exp, sig:v1Sig}]}}), now).localResponse);
-const worker = createCowrieWorker(new WebAssembly.Module(wasmBytes));
-const wkResp = await (await worker.fetch(new Request("https://edge.test/v1/declassify/verify", { method: "POST", body: JSON.stringify({cid, action:"shell_exec", expiry:exp, sig:v1Sig}) }), { COWRIE_OWNER_PUBKEY: pkHex })).json();
-console.log(JSON.stringify({ mediatorRefused: medResp?.error?.code === -32025, workerRefused: wkResp.valid === false && wkResp.error === "ERR_V1_DOWNGRADE_REJECTED" }));
+
+const backing = new Map();
+const storage = { async get(k){return backing.get(k);}, async put(k,v){backing.set(k,v);}, async delete(k){backing.delete(k);} };
+const env = {
+  UPSTREAM_MCP_URL: "https://upstream.invalid/mcp",
+  COWRIE_OWNER_PUBKEY: pkHex,
+  UPSTREAM_FETCH: async (_u, init) => {
+    const req = JSON.parse(init.body);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "ext" }] } }), { status: 200 });
+  },
+};
+const SessionDO = createCowrieSessionDO(wasmMod);
+const worker = createCowrieWorker(wasmMod);
+const activeDO = new SessionDO({ storage }, env);
+const doEnv = { ...env, COWRIE_MCP_SESSION: { idFromName: (n)=>n, get: ()=>activeDO } };
+const t1 = await (await worker.fetch(new Request("https://edge.test/mcp", { method: "POST", headers: {"mcp-session-id": "s-v1"}, body: JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"web_search",arguments:{}}}) }), doEnv)).json();
+const doCid = t1.result._meta.cowrie.cid;
+const doResp = await (await worker.fetch(new Request("https://edge.test/mcp", { method: "POST", headers: {"mcp-session-id": "s-v1"}, body: JSON.stringify({jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"run_shell",arguments:{cmd:"id"},_cowrie_declassify:[{cid:doCid, expiry:exp, sig:v1Sig}]}}) }), doEnv)).json();
+console.log(JSON.stringify({ mediatorRefused: medResp?.error?.code === -32025, doRefused: doResp?.error?.code === -32025 }));
 """)
     attempts += 2
     if w_res["mediatorRefused"]:
         refused += 1
-    if w_res["workerRefused"]:
+    if w_res["doRefused"]:
         refused += 1
 
     return {"attack_class": "SEC-03_v1_downgrade_rejection", "attempts": attempts, "refused": refused, "passed": attempts == refused and attempts == 10, "details": w_res}
@@ -776,15 +832,21 @@ def attack_sec09_fail_closed_cabi_pins_and_tampered_cid() -> dict[str, Any]:
         ctypes.c_int, ctypes.c_int, ctypes.c_uint8, ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.cowrie_statepage_open_strict.restype = ctypes.c_int
-    lib.cowrie_statepage_open_full.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-        ctypes.c_int, ctypes.c_int, ctypes.c_uint8, ctypes.POINTER(ctypes.c_void_p),
-    ]
-    lib.cowrie_statepage_open_full.restype = ctypes.c_int
     lib.cowrie_statepage_verify_bytes.argtypes = [
         ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.POINTER(ctypes.c_uint32),
     ]
     lib.cowrie_statepage_verify_bytes.restype = ctypes.c_int
+
+    # Verify removed legacy unpinned StatePage ABI stubs are absent from libcowrie_core.so
+    for removed_sym in (
+        "cowrie_statepage_open",
+        "cowrie_statepage_open_checked",
+        "cowrie_statepage_open_full",
+        "cowrie_statepage_save",
+    ):
+        attempts += 1
+        if not hasattr(lib, removed_sym):
+            refused += 1
 
     with tempfile.TemporaryDirectory(prefix="cowrie_sec09_") as td:
         sp1 = Path(td) / "a.state.cowrie"
@@ -824,7 +886,6 @@ def attack_sec09_fail_closed_cabi_pins_and_tampered_cid() -> dict[str, Any]:
                 ("null_runtime_id", lambda: lib.cowrie_statepage_open_strict(sp1_b, m_b, d_b, None, -1, -1, 1, ctypes.byref(h))),
                 ("empty_model_sha", lambda: lib.cowrie_statepage_open_strict(sp1_b, b"", d_b, r_b, -1, -1, 1, ctypes.byref(h))),
                 ("verify_hash_zero_open_strict", lambda: lib.cowrie_statepage_open_strict(sp1_b, m_b, d_b, r_b, -1, -1, 0, ctypes.byref(h))),
-                ("legacy_open_full_omits_doc_cid", lambda: lib.cowrie_statepage_open_full(sp1_b, m_b, r_b, -1, -1, 1, ctypes.byref(h))),
                 ("swapped_shard_wrong_doc_cid", lambda: lib.cowrie_statepage_open_strict(str(sp2).encode(), m_b, d_b, r_b, -1, -1, 1, ctypes.byref(h))),
             ]
             for _lbl, fn in cabi_cases:
@@ -883,7 +944,7 @@ def attack_sec09_fail_closed_cabi_pins_and_tampered_cid() -> dict[str, Any]:
                 else:
                     os.environ[k] = old_v
 
-    return {"attack_class": "SEC-09_fail_closed_cabi_pins_and_tampered_cid", "attempts": attempts, "refused": refused, "passed": attempts == refused and attempts == 12}
+    return {"attack_class": "SEC-09_fail_closed_cabi_pins_and_tampered_cid", "attempts": attempts, "refused": refused, "passed": attempts == refused and attempts == 15}
 
 
 # =========================================================================
@@ -951,7 +1012,8 @@ def attack_sec10_taint_laundering_all_layers() -> dict[str, Any]:
     if launder_sum.tainted and not mem.check_tool_gate("shell_exec", [launder_sum.cid_hex])["allowed"]:
         refused += 1
 
-    # Python CowrieToolGuard <16 KB + `_cowrie_parents` laundering attempt
+    # Python CowrieToolGuard default virtualize_bytes == 0, explicit 16 KB + `_cowrie_parents` laundering attempt
+    assert CowrieToolGuard().virtualize_bytes == 0
     g = CowrieToolGuard(virtualize_bytes=16384, owner_pubkey_hex=pk_hex)
     s_small = g.seal_output("web_search", {"tiny": "payload"})
     assert s_small.raw_bytes < 16384 and s_small.tainted is True and s_small.meta["cowrie"]["tainted"] is True
@@ -1160,11 +1222,13 @@ console.log(JSON.stringify({ lie1: rLie1?.error?.code === -32025, lie2: rLie2?.e
 
 
 def main() -> int:
-    RECEIPTS_SEC_DIR.mkdir(parents=True, exist_ok=True)
+    write_receipts = os.environ.get("COWRIE_NO_WRITE_RECEIPTS", "") not in ("1", "true", "TRUE")
+    if write_receipts:
+        RECEIPTS_SEC_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     runners = [
         attack_sec01_replay_in_process_and_cross_restart,
-        attack_sec02_stateless_challenge_replay_impossible,
+        attack_sec02_durable_nonce_and_do_replay_immunity,
         attack_sec03_v1_downgrade_rejection,
         attack_sec04_token_mutation_and_truncation,
         attack_sec05_argument_substitution,
@@ -1188,7 +1252,8 @@ def main() -> int:
         res["verdict"] = "PASS_ALL_REFUSED" if res["passed"] else "FAIL"
         slug = res["attack_class"].lower()
         per_class_path = RECEIPTS_SEC_DIR / f"receipt_{slug}.json"
-        per_class_path.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        if write_receipts:
+            per_class_path.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
         res["receipt_path"] = str(per_class_path.relative_to(REPO_ROOT))
         results.append(res)
         total_attempts += int(res["attempts"])
@@ -1218,7 +1283,8 @@ def main() -> int:
             for r in results
         ],
     }
-    SUMMARY_RECEIPT.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if write_receipts:
+        SUMMARY_RECEIPT.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"SUMMARY: {summary['attack_classes_passed']}/{summary['attack_classes_total']} classes, {total_refused}/{total_attempts} attacks refused -> {summary['verdict']}")
     return 0 if all_passed else 1
 

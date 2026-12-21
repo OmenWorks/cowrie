@@ -101,6 +101,51 @@ def _detect_path_fstype(path: Path) -> str:
         return "unknown"
 
 
+def _detect_avail_host_ram_bytes() -> int:
+    """Detect available host RAM from `/proc/meminfo` (fallback 8 GiB on non-Linux)."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) * 1024
+    except OSError:
+        pass
+    return 8 * 1024 * 1024 * 1024
+
+
+def _detect_avail_fs_bytes(path: Path) -> int:
+    """Detect available filesystem capacity at `path` (fallback 16 GiB)."""
+    try:
+        st = os.statvfs(str(path))
+        return int(st.f_bavail) * int(st.f_frsize)
+    except (OSError, AttributeError):
+        return 16 * 1024 * 1024 * 1024
+
+
+def _default_profile_caps(
+    storage_dir: Path,
+    profile_name: Optional[str],
+    native_v4: bool,
+) -> tuple[int, int]:
+    """Compute RAM/FS-aware `(max_cache_bytes, max_inflight_bytes)` defaults without Edge OOM.
+
+    Cloud / native V4 32K+ shards reach 4.3-10.0 GiB (`Llama-3.1-8B` .. `Llama-3.3-70B`), so
+    a fixed 512 MiB inflight cap or 8 GiB cache cap would silently skip or self-evict every shard.
+    """
+    gib = 1024 * 1024 * 1024
+    mem_avail = _detect_avail_host_ram_bytes()
+    fs_avail = _detect_avail_fs_bytes(storage_dir)
+    if profile_name == "cloud" or native_v4:
+        max_inflight = max(2 * gib, min(16 * gib, mem_avail // 4))
+        max_cache = max(16 * gib, min(64 * gib, fs_avail // 2))
+    else:
+        max_inflight = max(DEFAULT_MAX_INFLIGHT_BYTES, min(2 * gib, mem_avail // 8))
+        max_cache = max(DEFAULT_MAX_CACHE_BYTES, min(16 * gib, fs_avail // 2))
+    return max_cache, max_inflight
+
+
 class _ReusableSlabPool:
     """Bounded reusable host slab pool (pinned up to `pinned_cap_bytes`, pre-faulted pageable above).
 
@@ -500,8 +545,6 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
         self._storage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self._storage_dir, 0o700)
 
-        self._max_cache_bytes = int(extra.get("cowrie_max_cache_bytes", DEFAULT_MAX_CACHE_BYTES))
-        self._max_inflight_bytes = int(extra.get("cowrie_max_inflight_bytes", DEFAULT_MAX_INFLIGHT_BYTES))
         self._tenant_id = str(extra.get("cowrie_tenant_id") or os.environ.get("COWRIE_TENANT_ID", ""))
         self._tp_rank, self._tp_size, self._pp_rank, self._pp_size = _get_parallel_topology(vllm_config)
         self._cache_dtype = str(getattr(vllm_config.cache_config, "cache_dtype", "auto"))
@@ -520,6 +563,13 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
         self._native_v4: bool = bool(
             env_v4 if env_v4 is not None else extra.get("cowrie_backend_native_v4", default_v4)
         )
+        default_max_cache, default_max_inflight = _default_profile_caps(
+            self._storage_dir,
+            self._profile.name if self._profile is not None else None,
+            self._native_v4,
+        )
+        self._max_cache_bytes = int(extra.get("cowrie_max_cache_bytes", default_max_cache))
+        self._max_inflight_bytes = int(extra.get("cowrie_max_inflight_bytes", default_max_inflight))
         self._layout_ver: int = 4 if self._native_v4 else VLLM_LAYOUT_VER
         # MambaSpec fails closed by default under V4 until vLLM exposes exact recurrent-state slot layout.
         self._v4_mamba_mode: str = str(
@@ -762,10 +812,10 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self._native_v4:
-            if any(self._v4_layer_is_mamba.values()) and self._v4_mamba_mode not in ("align", "unsafe_experimental"):
+            if any(self._v4_layer_is_mamba.values()) and self._v4_mamba_mode != "unsafe_experimental":
                 raise ValueError(
                     "MambaSpec hybrid linear-attention state caches fail closed in CowrieKVConnectorV1 "
-                    "(vLLM recurrent-state slot layout is not exposed cleanly)."
+                    "(vLLM recurrent-state slot layout is not exposed cleanly; align/terminal scored 0/64 parity)."
                 )
             self._v4_layer_meta.clear()
             mapped_caches: dict[str, torch.Tensor] = {}
@@ -799,6 +849,7 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                             "block_axis": 0,
                             "shape": [num_blocks, page],
                             "dtype": str(byte_view.dtype),
+                            "orig_dtype": str(tensor.dtype),
                             "group_idx": self._v4_layer_to_group.get(layer_name, 0),
                             "canonical_byte_view": True,
                             "orig_shape": list(int(d) for d in tensor.shape),
@@ -821,6 +872,7 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                         "block_axis": b_axis,
                         "shape": list(shape),
                         "dtype": str(tensor.dtype),
+                        "orig_dtype": str(tensor.dtype),
                         "group_idx": self._v4_layer_to_group.get(layer_name, 0),
                         "canonical_byte_view": False,
                     }
@@ -909,7 +961,7 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                     if nt > 0 and nt % self._block_size == 0:
                         self._index_by_len.setdefault(nt, set()).add(f.name)
 
-    def _evict_lru_if_needed(self) -> None:
+    def _evict_lru_if_needed(self, keep_name: Optional[str] = None) -> None:
         if self._max_cache_bytes <= 0:
             return
         entries: list[tuple[float, int, Path]] = []
@@ -927,6 +979,8 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
         for _, sz, f in entries:
             if total <= self._max_cache_bytes:
                 break
+            if keep_name is not None and f.name == keep_name:
+                continue
             try:
                 f.unlink()
                 total -= sz
@@ -1016,7 +1070,9 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
             with self._lock:
                 self._stats["get_num_new_matched_tokens_calls"] += 1
                 self._stats["scheduler_misses"] += 1
-            self._flush_stats()
+                misses = self._stats["scheduler_misses"]
+            if misses == 1 or misses % 64 == 0:
+                self._flush_stats()
             return 0, False
         _, matched_tokens, _ = hit
         if matched_tokens <= num_computed_tokens:
@@ -1024,7 +1080,9 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
             with self._lock:
                 self._stats["get_num_new_matched_tokens_calls"] += 1
                 self._stats["scheduler_misses"] += 1
-            self._flush_stats()
+                misses = self._stats["scheduler_misses"]
+            if misses == 1 or misses % 64 == 0:
+                self._flush_stats()
             return 0, False
         self._cached_sched_matches[request.request_id] = hit
         new_matched = matched_tokens - num_computed_tokens
@@ -1062,6 +1120,7 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
         meta = CowrieConnectorMetadata()
+        consumed_load_ids: set[str] = set()
         for new_req in scheduler_output.scheduled_new_reqs:
             token_ids = list(new_req.prompt_token_ids or [])
             mm_hashes = _extract_mm_hashes(new_req)
@@ -1069,6 +1128,7 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
             req_salt = self._make_topo_salt(self._tp_rank, self._pp_rank, req_lora)
             if new_req.req_id in self._requests_need_load:
                 _, matched_toks = self._requests_need_load[new_req.req_id]
+                consumed_load_ids.add(new_req.req_id)
                 rm = CowrieReqMeta.build(
                     new_req.req_id,
                     token_ids,
@@ -1135,6 +1195,7 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                     acc[gi].extend(new_block_ids[gi])
             if req_id in self._requests_need_load and (resumed_ids is None or req_id in resumed_ids):
                 request, matched_toks = self._requests_need_load[req_id]
+                consumed_load_ids.add(req_id)
                 req_salt = self._make_topo_salt(self._tp_rank, self._pp_rank, _request_lora_tag(request))
                 if new_block_ids is not None:
                     req_tokens = getattr(request, "all_token_ids", None) or request.prompt_token_ids or []
@@ -1187,7 +1248,8 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                                 meta.requests.append(rm)
                     self._requests_pending_store.pop(req_id, None)
 
-        self._requests_need_load.clear()
+        for rid in consumed_load_ids:
+            self._requests_need_load.pop(rid, None)
         n_load = sum(1 for r in meta.requests if not r.is_store)
         n_store = sum(1 for r in meta.requests if r.is_store)
         with self._lock:
@@ -1425,15 +1487,25 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                                 self._max_inflight_bytes > 0
                                 and (self._inflight_bytes + total_bytes) > self._max_inflight_bytes
                             )
+                            or (
+                                self._max_cache_bytes > 0
+                                and total_bytes > self._max_cache_bytes
+                            )
                         )
+                        if not skip:
+                            self._inflight_saves.add(key)
+                            self._inflight_bytes += total_bytes
                     if skip:
                         self._fast_staging[key] = {"skipped": True, "total_bytes": total_bytes}
                         continue
-                    slab, is_pinned = self._slab_pool.acquire(total_bytes, want_pinned=is_cuda)
+                    slab: Optional[torch.Tensor] = None
+                    is_pinned = False
                     try:
+                        slab, is_pinned = self._slab_pool.acquire(total_bytes, want_pinned=is_cuda)
                         kv_quant, _ = _kv_dtype_tag(tmp.dtype)
                         entry = {
                             "skipped": False,
+                            "reserved": True,
                             "slab": slab,
                             "is_pinned": is_pinned,
                             "total_bytes": total_bytes,
@@ -1446,7 +1518,11 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                         }
                         self._fast_staging[key] = entry
                     except Exception:
-                        self._slab_pool.release(slab, is_pinned)
+                        if slab is not None:
+                            self._slab_pool.release(slab, is_pinned)
+                        with self._lock:
+                            self._inflight_saves.discard(key)
+                            self._inflight_bytes = max(0, self._inflight_bytes - total_bytes)
                         raise
                 if entry["skipped"]:
                     continue
@@ -1524,7 +1600,7 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                 self._stats["saved_tokens"] += int(num_tokens)
                 self._stats["saved_bytes"] += len(raw_bytes)
                 self._stats["save_ms_total"] = round(self._stats["save_ms_total"] + save_ms, 3)
-            self._evict_lru_if_needed()
+            self._evict_lru_if_needed(keep_name=sp.name)
         except Exception as exc:
             with self._lock:
                 self._stats["saves_failed"] += 1
@@ -1572,7 +1648,7 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                 self._stats["saved_tokens"] += int(num_tokens)
                 self._stats["saved_bytes"] += int(total_bytes)
                 self._stats["save_ms_total"] = round(self._stats["save_ms_total"] + save_ms, 3)
-            self._evict_lru_if_needed()
+            self._evict_lru_if_needed(keep_name=sp.name)
         except Exception as exc:
             with self._lock:
                 self._stats["saves_failed"] += 1
@@ -1633,6 +1709,13 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                         dst = self._kv_caches[lname]
                         if str(dst.dtype) != entry["dtype"]:
                             raise ValueError(f"V4 dtype mismatch for {lname}: {dst.dtype} vs {entry['dtype']}")
+                        live_orig_dtype = str(self._v4_layer_meta.get(lname, {}).get("orig_dtype", dst.dtype))
+                        if "orig_dtype" in entry and live_orig_dtype != str(entry["orig_dtype"]):
+                            raise ValueError(
+                                f"V4 underlying KV dtype mismatch for {lname}: {live_orig_dtype} vs {entry['orig_dtype']}"
+                            )
+                        if entry.get("mamba_terminal"):
+                            raise ValueError(f"Unsupported mamba_terminal V4 shard for {lname}")
                         b_axis = int(entry["block_axis"])
                         g_idx = int(entry["group_idx"])
                         n_blks = int(entry["n_blocks"])
@@ -1745,8 +1828,11 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                 else:
                     raw_blks = (req.slot_mapping[::g_bs] // g_bs).tolist()[:full_n_blks]
                 is_mamba_layer = self._v4_layer_is_mamba.get(lname, "Mamba" in spec_cls)
-                is_mamba_term = (self._v4_mamba_mode == "terminal" and is_mamba_layer and len(raw_blks) > 1)
-                sel_blks = raw_blks[-1:] if is_mamba_term else raw_blks
+                if is_mamba_layer and self._v4_mamba_mode != "unsafe_experimental":
+                    raise ValueError(
+                        "MambaSpec hybrid linear-attention state caches fail closed in CowrieKVConnectorV1"
+                    )
+                sel_blks = raw_blks
                 if not sel_blks:
                     continue
                 is_cuda = bool(getattr(t, "is_cuda", False))
@@ -1765,9 +1851,10 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                     "block_axis": b_axis,
                     "full_n_blocks": len(raw_blks),
                     "n_blocks": len(sel_blks),
-                    "mamba_terminal": is_mamba_term,
+                    "mamba_terminal": False,
                     "shape": list(tmp.shape),
                     "dtype": str(tmp.dtype),
+                    "orig_dtype": str(meta_l.get("orig_dtype", tmp.dtype)),
                     "rel_offset": cur_off,
                     "nbytes": nb,
                 })
@@ -1801,7 +1888,10 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
             with self._lock:
                 if key in self._inflight_saves:
                     continue
-                if self._max_inflight_bytes > 0 and (self._inflight_bytes + total_bytes) > self._max_inflight_bytes:
+                if (
+                    (self._max_inflight_bytes > 0 and (self._inflight_bytes + total_bytes) > self._max_inflight_bytes)
+                    or (self._max_cache_bytes > 0 and total_bytes > self._max_cache_bytes)
+                ):
                     self._stats["saves_skipped_inflight_cap"] += 1
                     any_change = True
                     continue
@@ -1895,8 +1985,13 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                     slab = entry["slab"]
                     is_pinned = bool(entry["is_pinned"])
                     used_cuda = bool(entry.get("used_cuda", False))
+                    reserved = bool(entry.get("reserved", False))
                     if entry["seen"] != entry["n_layers"]:
                         self._release_slab_safe(slab, is_pinned, used_cuda)
+                        if reserved:
+                            with self._lock:
+                                self._inflight_saves.discard(key)
+                                self._inflight_bytes = max(0, self._inflight_bytes - nbytes)
                         continue
                     cuda_event = None
                     if used_cuda and self._d2h_stream is not None:
@@ -1904,7 +1999,10 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                         cuda_event.record(self._d2h_stream)
                     aborted = False
                     with self._lock:
-                        if key in self._inflight_saves:
+                        if reserved:
+                            self._stats["saves_submitted"] += 1
+                            any_change = True
+                        elif key in self._inflight_saves:
                             aborted = True
                         elif self._max_inflight_bytes > 0 and (self._inflight_bytes + nbytes) > self._max_inflight_bytes:
                             self._stats["saves_skipped_inflight_cap"] += 1
@@ -1951,13 +2049,17 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                 with self._lock:
                     if key in self._inflight_saves:
                         continue
-                    if self._max_inflight_bytes > 0 and (self._inflight_bytes + nbytes) > self._max_inflight_bytes:
+                    if (
+                        (self._max_inflight_bytes > 0 and (self._inflight_bytes + nbytes) > self._max_inflight_bytes)
+                        or (self._max_cache_bytes > 0 and nbytes > self._max_cache_bytes)
+                    ):
                         self._stats["saves_skipped_inflight_cap"] += 1
                         any_change = True
                         logger.warning(
-                            "Skipping Cowrie KV save (%d B): host-RAM inflight cap %d B reached",
+                            "Skipping Cowrie KV save (%d B): host-RAM inflight/cache cap reached (inflight=%d B, cache=%d B)",
                             nbytes,
                             self._max_inflight_bytes,
+                            self._max_cache_bytes,
                         )
                         continue
                     self._inflight_saves.add(key)
@@ -1977,13 +2079,17 @@ class CowrieKVConnectorV1(KVConnectorBase_V1, _SupportsHMA):
                     raise
         finally:
             self._staging.clear()
-            for orphan in self._fast_staging.values():
+            for orphan_key, orphan in self._fast_staging.items():
                 if not orphan.get("skipped") and "slab" in orphan:
                     self._release_slab_safe(
                         orphan["slab"],
                         bool(orphan.get("is_pinned", False)),
                         bool(orphan.get("used_cuda", False)),
                     )
+                    if orphan.get("reserved"):
+                        with self._lock:
+                            self._inflight_saves.discard(orphan_key)
+                            self._inflight_bytes = max(0, self._inflight_bytes - int(orphan.get("total_bytes", 0)))
             self._fast_staging.clear()
             if any_change:
                 self._flush_stats()

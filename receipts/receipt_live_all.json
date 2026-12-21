@@ -1,7 +1,7 @@
 {
   "eureka": {
     "engine": "eureka_engine_gpu_and_llb_serve",
-    "model": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+    "model": "~/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
     "kv_type": "q8_0",
     "agent_memory_and_trust": {
       "store_triage_lens_ok": true,
@@ -21,7 +21,7 @@
       "e2e_speedup_x": 5.0,
       "process1_needle2_ans": "7.07 ms",
       "process2_needle3_ans": "0x80",
-      "restore_log": "engine: cowrie: restored K=2688 (100.28 MB, kv=2) in 96.30 ms from /home/omen/cowrie/receipts/_nvme_eureka_states/f83dcedc568c296e_k2688.state.cowrie (SHA-NI verified)",
+      "restore_log": "engine: cowrie: restored K=2688 (100.28 MB, kv=2) in 96.30 ms from ~/cowrie/receipts/_nvme_eureka_states/f83dcedc568c296e_k2688.state.cowrie (SHA-NI verified)",
       "controls": {
         "model_mismatch_08b_blocked": true,
         "kv_quant_mismatch_f16_blocked": true,
@@ -32,11 +32,11 @@
   },
   "llama_server": {
     "engine": "prism_llama_server_q4_kv",
-    "model": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+    "model": "~/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
     "r2_lens_answer": "COWRIE-LLAMA-Q4-OK",
     "prompt_tokens": 159,
     "hop1_taint_blocked": true,
-    "statepage_sp_receipt": "/home/omen/cowrie/receipts/receipt_shani_kvquant.json",
+    "statepage_sp_receipt": "~/cowrie/receipts/receipt_shani_kvquant.json",
     "verdict": "PASS"
   }
 }

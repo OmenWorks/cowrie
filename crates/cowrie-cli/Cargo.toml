@@ -13,9 +13,6 @@ description = "cowrie — inspection, verification, lens projection, and zero-tr
 name = "cowrie"
 path = "src/main.rs"
 
-[features]
-default = []
-bench = ["cowrie-core/ivf"]
-
 [dependencies]
-cowrie-core = { path = "../cowrie-core", default-features = false }
+cowrie-core = { path = "../cowrie-core" }
+cowrie-lease = { path = "../cowrie-lease" }

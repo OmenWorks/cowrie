@@ -364,7 +364,178 @@ def main() -> None:
         except cowrie.CowrieError:
             pass
 
-    print("ALL EVIDENCE BUNDLE TESTS PASSED (7/7 scenarios: offline CLI + Python C-ABI + tamper/revocation/replay/rollback)")
+        # 8. Revoked / historical_only key MUST NOT seal EvidenceSeal even with backdated issued_at
+        hist_seal_bundle = evidence.pack_evidence_bundle(
+            bundle_id="bndl-hist-seal",
+            tenant_id="tenant-acme",
+            time_range={"start": 1796000000, "end": 1796001000},
+            trust_bundle=fx["trust_bundle"],
+            cwwal_segments=[fx["seg"]],
+            approvals=fx["approvals"],
+            signer_seed_32=fx["kid1_seed"],
+            signer_kid="kid-2026-q3",  # historical_only!
+            issued_at=1796000200,
+        )
+        try:
+            evidence.verify_evidence_bundle(hist_seal_bundle, root_pk)
+            raise AssertionError("historical_only key must not seal EvidenceSeal")
+        except cowrie.CowrieError as e:
+            assert e.code == "ERR_AUTH_MAC_MISMATCH", e
+
+        # 9. seal.issued_at < max(token.issued_at) or < trust_bundle.issued_at MUST fail closed
+        backdated_seal = evidence.pack_evidence_bundle(
+            bundle_id="bndl-backdated-seal",
+            tenant_id="tenant-acme",
+            time_range={"start": 1796000000, "end": 1796001000},
+            trust_bundle=fx["trust_bundle"],
+            cwwal_segments=[fx["seg"]],
+            approvals=fx["approvals"],
+            signer_seed_32=fx["kid2_seed"],
+            signer_kid="kid-2026-q4",
+            issued_at=1796000500,  # < tok2.issued_at (1796000600) and < tb.issued_at (1796001000)
+        )
+        try:
+            evidence.verify_evidence_bundle(backdated_seal, root_pk)
+            raise AssertionError("backdated seal.issued_at must fail")
+        except cowrie.CowrieError as e:
+            assert e.code == "ERR_AUTH_MAC_MISMATCH", e
+
+        # 10. Multi-segment .cwwal sequence gap on SAME node_id with VALID CWAL v2 genesis MUST fail closed
+        import hashlib
+        import struct
+
+        def _make_valid_cwal_v2_empty(bseq: int) -> tuple[bytes, str]:
+            g2 = hashlib.sha256(b"COWRIE_WAL_GENESIS_V2\x00" + struct.pack("<Q", bseq)).digest()
+            raw = b"CWAL" + struct.pack("<IQ", 2, bseq) + g2[:16]
+            return raw, g2.hex()
+
+        gap_wal_raw, gap_head = _make_valid_cwal_v2_empty(5)
+        gap_seg = evidence.encode_cwwal_segment_record(
+            node_id="proxy-us-east-1",  # exact same node_id as fx["seg"] (next_seq=3)!
+            segment_index=1,
+            base_seq=5,  # gap! prev seg ended at next_seq=3
+            next_seq=5,
+            head_hash_hex=gap_head,
+            raw_wal_bytes=gap_wal_raw,
+        )
+        gap_bundle = evidence.pack_evidence_bundle(
+            bundle_id="bndl-wal-gap",
+            tenant_id="tenant-acme",
+            time_range={"start": 1796000000, "end": 1796001000},
+            trust_bundle=fx["trust_bundle"],
+            cwwal_segments=[fx["seg"], gap_seg],
+            approvals=[],
+            signer_seed_32=fx["kid2_seed"],
+            signer_kid="kid-2026-q4",
+            issued_at=1796001000,
+        )
+        try:
+            evidence.verify_evidence_bundle(gap_bundle, root_pk)
+            raise AssertionError("WAL sequence gap must fail")
+        except cowrie.CowrieError as e:
+            assert e.code == "ERR_ROOT_MISMATCH", e
+
+        # 11. Valid 0-record CWAL v2 header at base_seq=999 MUST NOT satisfy anchor_min_next_seq=10
+        #     (neither standalone NOR paired with a 1-record segment on another node_id!)
+        fake_empty_raw, fake_head = _make_valid_cwal_v2_empty(999)
+        fake_seg = evidence.encode_cwwal_segment_record(
+            node_id="node-fake",
+            segment_index=0,
+            base_seq=999,
+            next_seq=999,
+            head_hash_hex=fake_head,
+            raw_wal_bytes=fake_empty_raw,
+        )
+        for bid, segs in [
+            ("bndl-empty-anchor", [fake_seg]),
+            ("bndl-multi-empty-anchor", [fx["seg"], fake_seg]),
+        ]:
+            empty_anchor_bundle = evidence.pack_evidence_bundle(
+                bundle_id=bid,
+                tenant_id="tenant-acme",
+                time_range={"start": 1796000000, "end": 1796001000},
+                trust_bundle=fx["trust_bundle"],
+                cwwal_segments=segs,
+                approvals=[],
+                signer_seed_32=fx["kid2_seed"],
+                signer_kid="kid-2026-q4",
+                issued_at=1796001000,
+                anchor_min_next_seq=10,
+            )
+            try:
+                evidence.verify_evidence_bundle(empty_anchor_bundle, root_pk)
+                raise AssertionError(f"{bid}: 0-record CWAL v2 header must not satisfy anchor_min_next_seq > 0")
+            except cowrie.CowrieError as e:
+                assert e.code == "ERR_ROOT_MISMATCH", e
+
+        # 12. Smuggled `_cowrie_*` key inside approval["args"] MUST fail closed
+        smuggled_appr = dict(fx["approvals"][0])
+        smuggled_appr["args"] = {**fx["approvals"][0]["args"], "_cowrie_smuggled": "evil"}
+        smuggled_bundle = evidence.pack_evidence_bundle(
+            bundle_id="bndl-smuggle",
+            tenant_id="tenant-acme",
+            time_range={"start": 1796000000, "end": 1796001000},
+            trust_bundle=fx["trust_bundle"],
+            cwwal_segments=[fx["seg"]],
+            approvals=[smuggled_appr],
+            signer_seed_32=fx["kid2_seed"],
+            signer_kid="kid-2026-q4",
+            issued_at=1796001000,
+        )
+        try:
+            evidence.verify_evidence_bundle(smuggled_bundle, root_pk)
+            raise AssertionError("smuggled _cowrie_* key inside approval args must fail")
+        except cowrie.CowrieError as e:
+            assert e.code == "ERR_INVALID_CONTRACT", e
+
+        # 13. session_taint_root-bound approval verifies cleanly, and verify_trust_bundle rejects invalid key windows
+        t_c1 = cowrie.verify_frame(cowrie.encode_json({"a": 1}, authority=cowrie.AUTH_UNTRUSTED_EXT))["cid"]
+        t_c2 = cowrie.verify_frame(cowrie.encode_json({"b": 2}, authority=cowrie.AUTH_UNTRUSTED_EXT))["cid"]
+        root_cid = cowrie.session_taint_root_cid([t_c1, t_c2])
+        root_tok = cowrie.sign_capability_v2(
+            fx["kid2_seed"], root_cid, "shell_exec", "run_shell", {"cmd": "echo root"},
+            "mcp-prod", "sess-root", 1796000700, 1796000800, bytes([0xCC]) * 16,
+        )
+        root_tok_only = {k: v for k, v in root_tok.items() if k != "cid"}
+        root_tok_only["session_taint_root"] = root_cid[2:].hex()
+        root_bundle = evidence.pack_evidence_bundle(
+            bundle_id="bndl-session-root",
+            tenant_id="tenant-acme",
+            time_range={"start": 1796000000, "end": 1796001000},
+            trust_bundle=fx["trust_bundle"],
+            cwwal_segments=[fx["seg"]],
+            approvals=[{
+                "approval_id": "appr-root",
+                "decision": "allow",
+                "kid": "kid-2026-q4",
+                "args": {"cmd": "echo root"},
+                "token": root_tok_only,
+            }],
+            signer_seed_32=fx["kid2_seed"],
+            signer_kid="kid-2026-q4",
+            issued_at=1796001000,
+        )
+        rep_root = evidence.verify_evidence_bundle(root_bundle, root_pk)
+        assert rep_root["ok"] is True and rep_root["cap_v2_signatures_verified"] == 1
+
+        bad_tb = evidence.sign_trust_bundle(
+            fx["root_seed"],
+            {
+                "tenant_id": "tenant-acme",
+                "revocation_epoch": 1,
+                "keys": [{
+                    "kid": "k-bad",
+                    "pubkey": cowrie.ed25519_pubkey(fx["kid2_seed"]).hex(),
+                    "state": "active_sign",
+                    "valid_from": 2000,
+                    "valid_until": 1000,  # inverted window!
+                    "revoked_at": 0,
+                }],
+            },
+        )
+        assert evidence.verify_trust_bundle(bad_tb, root_pk) is False
+
+    print("ALL EVIDENCE BUNDLE TESTS PASSED (13/13 scenarios: offline CLI + Python C-ABI + tamper/revocation/replay/rollback/phase2)")
 
 
 if __name__ == "__main__":

@@ -8,10 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cowrie_core::canonical::{parse_plain_json_to_value, value_to_plain_json, Value};
 use cowrie_core::ed25519::compute_session_taint_root;
-use cowrie_core::lease::host::{
-    pin_canonical_workspace_root, rollback_lease_to_seq, LeaseStateStore, RevocationList,
+use cowrie_lease::host::{
+    pin_canonical_workspace_root, rollback_lease_to_seq, write_atomic_0600, LeaseStateStore,
+    RevocationList,
 };
-use cowrie_core::lease::{
+use cowrie_lease::{
     LeasePolicy, LeaseTier, LeaseTokenV1, DEFAULT_CHECKPOINT_EVERY_S, DEFAULT_MAX_SNAPSHOT_BYTES,
     DEFAULT_T1_LEASE_TTL_SECS, DEFAULT_T2_LEASE_TTL_SECS, LEASE_FLAG_HIGH_RISK,
     LEASE_FLAG_LONG_LEASE, LEASE_FLAG_SINGLE_USE,
@@ -435,7 +436,7 @@ fn cmd_lease_issue(args: &[String]) {
 
     let json = tok.to_json();
     if let Some(ref op) = out_path {
-        fs::write(op, format!("{}\n", json)).unwrap_or_else(|e| {
+        write_atomic_0600(Path::new(op), format!("{}\n", json).as_bytes()).unwrap_or_else(|e| {
             eprintln!("Failed to write '{}': {}", op, e);
             process::exit(1);
         });
