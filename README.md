@@ -25,7 +25,11 @@
 **The canonical binary runtime for live AI systems — verified KV & feature StatePages (`CWSP` v1/v2 for `vLLM V4`, `llama.cpp`, Minsky Tier-2 hibernation, and `W-SHARD`), `98%–100%` KV prefix reuse (`A2-Split`), `S3` semantic capsules, Two-Level Physical Quarantine (`FrameTaintScope`), cryptographic capability & provenance enforcement, split zero-dependency Autonomy Leases (`cowrie-lease`), Lifetime III `CWRF` NVMe adapter packs, and offline audit verification.**
 
 ```bash
-pip install cowrie-ai==2.0.0
+# Latest PyPI release (v1.3.1):
+pip install cowrie-ai
+
+# v2.0.0 from source (includes CWSP v2 & split cowrie-lease):
+pip install "git+https://github.com/OmenWorks/cowrie.git"
 ```
 
 ---
@@ -85,10 +89,11 @@ See [`OmenWorks/wshard`](https://github.com/OmenWorks/wshard) and its committed 
 ### Install from PyPI
 
 ```bash
-pip install cowrie-ai==2.0.0
+pip install cowrie-ai
 cowrie --help
 python3 -c "import cowrie; print(cowrie.__version__)"
 ```
+*(For v2.0.0 from source: `pip install "git+https://github.com/OmenWorks/cowrie.git"`.)*
 
 Prebuilt `manylinux` wheels and source distributions (`sdist`, builds offline in `< 10 s` with zero-dependency Rust `cargo` on macOS, Windows, `aarch64`, and Linux) live on [PyPI (`cowrie-ai`)](https://pypi.org/project/cowrie-ai/) and [GitHub Releases](https://github.com/OmenWorks/cowrie/releases).
 
